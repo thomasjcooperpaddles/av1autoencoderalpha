@@ -104,6 +104,18 @@ cpu_max_pct = 88
 # fallback and is the ONLY option on AMD, Intel and Apple Silicon.
 sr_backend = auto
 
+# How the CUDA backend runs the model (0.294).
+#   trt    a TensorRT engine of the same model: 2.6-2.8x faster on the
+#          upscale stage, same finished picture. Needs the tensorrt_cu12
+#          Python package; without it, or for a model it cannot take, the
+#          run uses torch and the log says "TensorRT not used". Engines
+#          are built once per card (about 20 s) into models_cuda\trt_cache.
+#   torch  PyTorch only, as before 0.294.
+# sr_channels_last = 1 lays the torch model out NHWC (1.4-1.7x, same
+# output). It applies whenever torch runs the model.
+sr_engine = trt
+sr_channels_last = 1
+
 sr_model = realesr-general-x4v3
 
 # Extra data rate for genuinely high quality sources, as a percentage.
@@ -123,7 +135,7 @@ metadata_enable = 1
 
 # Free API key from https://www.themoviedb.org/settings/api
 # Without one, lookups are skipped and files keep their original names.
-tmdb_api_key = 4128f0600ff5a5b2846859615b173f83
+tmdb_api_key =
 
 # Rename finished files from the metadata. 0 tags only.
 rename_files = 1
@@ -258,13 +270,27 @@ subs_langs = eng,en,jpn,ja,jp,und
 # and larger files; each step is worth roughly 12 percent bitrate, so
 # -2 is about +26 percent and -4 about +59 percent.
 #
-# This is the only quality lever NVENC has left. Preset, tune, lookahead
-# and adaptive quantisation are already at their maximum settings, so
-# there is nothing else to turn up: the remaining choice is bitrate.
-# If you want genuinely better quality per byte rather than more bytes,
-# set encoder = svtav1 instead, which is measurably more efficient than
-# any hardware encoder but takes hours per film rather than minutes.
+# This is the only quality lever NVENC has left. Preset p7, tune uhq, a
+# full-resolution first pass and the temporal filter are all on, and a
+# lookahead past 32 frames was measured to change nothing (2026-10-28).
+# Adaptive quantisation is decided by UHQ itself: the spatial/temporal AQ
+# switches are ignored under uhq (measured, byte-identical files), so
+# they are not a lever either. The remaining choice is bitrate.
 cq_offset = 0
+
+# The same, for ANIMATION only, added on top of cq_offset (0.296). 0
+# treats animation like live action. -2 gives animation about 26 percent
+# more data for a cleaner picture. The size cap still applies.
+anim_cq_offset = 0
+
+# NVENC's own temporal filter: 4 on (default since 0.296), 0 off. It
+# averages matching detail across neighbouring frames before encoding,
+# which steadies the picture and saves bits - MEASURED: 2.9 percent
+# smaller on average at the same quality, 20 percent on clean digital
+# live action, about 13 percent slower to encode. It is part of NVIDIA's
+# UHQ tuning; 0.295 and earlier switched it off because it can soften
+# fast fine detail such as rain or wind in leaves.
+nvenc_tf_level = 4
 
 # How far the finished picture may differ in length from the source
 # before the file is called failed, in seconds.
@@ -296,6 +322,19 @@ lowres_trim_h = 576
 lowres_cq_trim = 8
 lowres_cq_ceil = 36
 
+# SIZE CAP (0.295). No finished file may be more than this many percent
+# larger than its source, even after an upscale:
+#   size_cap_pct       every source (+50 = at most 1.5x the source file)
+#   size_cap_pct_720   720p sources, decided on the stored width
+#                      (1100 to 1699), so 1280x720 and 1280x528 both count
+# The quality settings still decide how a file looks when it fits. When it
+# would not fit, the picture's bitrate is held to what the cap allows:
+# the normal path encodes once more under that ceiling, and the upscale
+# path holds each chunk to the budget still left. A file that still lands
+# over is put on the review list. 0 switches a cap off.
+size_cap_pct = 50
+size_cap_pct_720 = 100
+
 # Sources with at least this many lines of real picture keep the quality
 # number their tier earned, even when they are upscaled to 1080.
 #
@@ -314,32 +353,36 @@ upscale_cq_max_h = 720
 # ---------------------------------------------------------------------
 # How many lines of ACTUAL PICTURE to aim for. Bars are never counted,
 # so a letterboxed film is measured on the picture inside them.
-#   1080   the standard, and the default
-#   2160   4K, opt-in
-# 2160 only produces a 4K master when the source is ALREADY close to 4K.
-# A DVD or a 1080p Blu-ray in a 4K batch is still finished at 1080p: the
-# AI upscaler never aims above 1080 lines, because inventing 4K detail
-# from a smaller source bakes artifacts in permanently.
+#   2160   the default since 0.297 (Tom, 2026-10-28: "4k sources mean
+#          produce a 4k output"). A picture taller than 1080 lines once
+#          the bars are off passes through at its own size (0.298) - a
+#          4K film stays 4K, a scope film keeps its 1608 lines, a 1440p
+#          source stays 1440p; only a picture taller than 2160 lines
+#          comes down to 2160. At or under 1080 lines: the 1080 standard.
+#   1080   every source finishes at 1080, taller ones brought down
+# Nothing is ever scaled UP past 1080 lines: a DVD or a 1080p Blu-ray in
+# a 4K batch is still finished at 1080p, because the AI upscaler never
+# aims above 1080 lines - inventing 4K detail from a smaller source
+# bakes artifacts in permanently.
 #
 # The GUI dropdown starts from this value every time the window opens
-# and a change there applies to that run only, exactly like no_sr and
-# sdr_to_hdr. This is library-wide policy, not a per-run preference.
-target_res = 1080
+# and a change there applies to that run only, exactly like no_sr.
+# This is library-wide policy, not a per-run preference.
+target_res = 2160
 
-# What counts as "close to 4K", and so eligible for a 4K master.
-# Measured on the stored WIDTH rather than the height, because width
-# survives letterboxing: a 2.39:1 UHD is 3840x1608 once the bars come
-# off, which a height test would wrongly reject. uhd_min_pixels is the
-# second guard so a 3840x1080 ultrawide cannot qualify on width alone.
+# In 4K mode, a picture taller than 1080 lines once the bars are off is
+# PASSED THROUGH at its own size (0.298, Tom: "anything above 1080
+# vertical lines ... purely pass through; no upscaling"); only a picture
+# taller than 2160 lines comes down to 2160. Nothing is padded up any
+# more (0.24-0.297 brought a 1.85:1 UHD at 2076 lines up to 2160).
+#
+# What counts as a true 4K SOURCE - which now decides only whether the
+# 4K artifact repair (artifact_repair below) may run on it. Measured on
+# the stored WIDTH, because width survives letterboxing: a 2.39:1 UHD is
+# 3840x1608 once the bars come off. uhd_min_pixels is the second guard
+# so a 3840x1080 ultrawide cannot qualify on width alone.
 uhd_min_width = 3000
 uhd_min_pixels = 5500000
-
-# Real picture within this percentage of 2160 lines is brought UP to
-# 2160 exactly; anything further below keeps its native size. A 1.85:1
-# UHD has 2076 real lines, which is 96.1 pct, so it pads. A 2.39:1 scope
-# title has 1608 lines, which is 74.4 pct, so it stays as it is rather
-# than being stretched to a line count it was never shot at.
-uhd_pad_band_pct = 10
 
 # Size ceiling for a 4K master, in GB. SOFT on purpose. The target is
 # the smaller of the source's own size and this number, so a 6 GB web-dl
@@ -425,21 +468,57 @@ deband_mode = auto
 # single ffmpeg command. Ignored if mkvmerge is not installed.
 mux_mkvmerge = 1
 
+# When a source's audio stops before its picture does. Streaming
+# releases often end with silent dubbing-credit cards after the film's
+# own credits, so the original-language track is a few seconds - or a
+# few minutes - shorter than the picture. With this on, exactly the
+# measured shortfall is appended as silence so the finished track is
+# whole. Nothing is shifted and the audio-length check is unchanged:
+# audio lost DURING an encode still fails the file. Set to 0 to have
+# such sources fail as audio_short instead.
+audio_tail_pad = 1
+# The most silence that will ever be appended, in seconds. A source
+# track that stops further short than this is treated as damaged and
+# the file is failed before encoding.
+audio_tail_pad_max_sec = 600
+
+# Whose numbers a film in a story universe is named with.
+#   mine     the number on YOUR source file name, for the universes you
+#            numbered yourself (Marvel_27, Marvel_x05, 007_25, Star_wars2,
+#            Star_trek10). A source in one of those with no number is named
+#            Marvel-Title-... without one and put on the review list. The
+#            universes you never numbered (DC, Disney, HarryPotter, LOTR,
+#            MadMax) use release order from av1_universe_order.json.
+#   release  release order for every universe, ignoring source numbers.
+# Which universes are which is the "numbering" block at the top of
+# av1_universe_order.json.
+universe_numbering = mine
+
 # Hardware video decode. auto tests it at startup and uses it if the
 # card supports it, which is the single biggest speed gain on 4K:
 # decoding 4K HEVC in software pins the CPU and leaves the GPU encoder
 # waiting for frames. cuda forces it, none disables it.
 hwaccel = auto
 
-# Fixed audio layout. Every kept track is re-encoded to Opus in this
-# exact order, and everything else is dropped, including commentary and
-# audio-description tracks:
-#   1 English stereo downmix      2 Japanese stereo downmix
-#   3 English original surround   4 Japanese original surround
+# Fixed audio layout (Tom's spec, 2026-08-15), in this exact order;
+# everything else is dropped, including commentary and audio-description
+# tracks:
+#   a1 English, dialogue-boosted stereo downmix (Opus, the default track;
+#      a foreign track leads instead, unboosted, only if there is no
+#      English)
+#   a2 English original at its own layout - the master, copied untouched
+#      under audio_mode auto (see audio_mode)
+#   a3 Japanese original, never boosted, when a1 and a2 are both English
+# 0 falls back to the older per-track layout, which is the only thing
+# audio_eng_stereo_only, audio_mix_first, audio_keep_all and
+# audio_add_stereo_mix below act on.
 audio_fixed_layout = 1
 
-# Opus quality for the original surround tracks, kbps per channel.
-# 128 is well past transparent; 80 is already hard to tell from source.
+# Opus quality for an original track that IS re-encoded, kbps per
+# channel: under audio_mode opus or aac, or the older layout. Under
+# audio_mode auto (the default) the originals are copied and this is not
+# used. 128 is well past transparent; 80 is already hard to tell from
+# source.
 audio_opus_per_ch = 128
 
 # Which audio languages to keep. A Blu-ray remux ships every dub, and
@@ -447,12 +526,12 @@ audio_opus_per_ch = 128
 # gigabytes of audio nobody plays. Blank keeps every language.
 audio_langs = eng,en,jpn,ja,jp
 
-# For English, keep only the generated stereo downmix rather than the
-# surround masters. Any English 2 channel track already in the source is
-# kept as well. Set to 0 to keep the English surround tracks too.
+# OLDER LAYOUT ONLY (audio_fixed_layout = 0); the fixed layout ignores
+# this and the next three. For English, keep only the generated stereo
+# downmix rather than the surround masters.
 audio_eng_stereo_only = 1
 
-# List the stereo downmix first, so players open on it.
+# Older layout only: list the stereo downmix first.
 audio_mix_first = 1
 
 # Seconds with no forward progress before an encode is treated as hung
@@ -461,17 +540,15 @@ audio_mix_first = 1
 # actually a stall. 0 disables the watchdog.
 stall_timeout_sec = 420
 
-# Keep every audio track, ordered with English first. 0 keeps only the
-# single best track, which is how older versions behaved.
+# Older layout only: keep every audio track, English first.
 audio_keep_all = 1
 
-# Add a stereo downmix of any English surround track, with the centre
-# channel lifted for dialogue. Useful on headphones and TV speakers.
-# The surround track stays the default; this one is there to be chosen.
+# Older layout only: add a stereo downmix of an English surround track.
+# (The fixed layout always builds a1 as that downmix.)
 audio_add_stereo_mix = 1
 
-# Centre channel lift in that downmix. 1.0 is the normal downmix, which
-# already lifts centre 30 percent. 1.25 lifts it further again.
+# Centre channel lift in the a1 downmix. 1.0 is the normal downmix,
+# which already lifts centre 30 percent. 1.25 lifts it further again.
 audio_mix_centre = 1.25
 
 # Dialogue enhancement strength on the downmix, 0 to 3. ffmpeg's
@@ -482,31 +559,34 @@ audio_mix_enhance = 0.6
 # instead of showing whichever track happened to be first in the source.
 subs_blank_first = 1
 
-# What happens to the audio track.
+# What happens to the ORIGINAL audio tracks (a2 English original, a3
+# Japanese, a foreign lead). The boosted a1 is always encoded (Opus,
+# 256 kbps) because it is filtered.
 #
-#   auto    keep the original stream untouched when it is already a
-#           codec every player handles (AC3, E-AC3, AAC, DTS, TrueHD,
-#           FLAC, MP3, Opus, PCM), and convert anything more awkward to
-#           Opus. This is the default and it loses nothing on a normal
-#           DVD or Blu-ray rip.
-#   copy    never re-encode. Truest to the source. A very old or unusual
-#           codec may then need transcoding at playback time.
-#   opus    always convert to Opus. Best quality for the size of any
-#           current lossy codec, and handles surround properly.
-#   aac     always convert to AAC. Only worth it for a player that
-#           refuses Opus.
+#   auto    the master itself, copied untouched, when it is a codec
+#           every player handles (AC3, E-AC3, AAC, DTS and DTS-HD MA,
+#           TrueHD, FLAC, MP3, Opus, PCM); lossless FLAC for anything
+#           more awkward, and for a track that needs silence added at the
+#           end. Nothing is lost. The default since 0.297 (Tom,
+#           2026-10-28: "use less compression for the audio; don't
+#           attempt to save space here"). A DTS-HD MA 5.1 film carries
+#           roughly 3-4 GB of sound this way.
+#   copy    the same, but copies even an awkward codec.
+#   opus    re-encode to Opus (the 0.296 behaviour): much smaller, lossy.
+#   aac     re-encode to AAC. Only worth it for a player that refuses
+#           Opus.
 #
 # Re-encoding audio that is already lossy loses a little every time, so
 # copying is the honest answer whenever the source codec is fine.
-audio_mode = opus
+audio_mode = auto
 
-# Set to 1 to fold surround down to stereo. Off by default, so a 5.1
-# track stays 5.1. Turning this on forces a re-encode, because filters
-# cannot be applied to a copied stream.
+# OLDER LAYOUT ONLY (audio_fixed_layout = 0) - the fixed layout ignores
+# this and audio_denoise below, and its a1 is already the stereo
+# downmix. Set to 1 to fold surround down to stereo; forces a re-encode.
 audio_downmix = 0
 
-# Set to 1 to run a noise reducer over badly starved audio. Off by
-# default. It only engages below about 64 kbps a channel, so a normal
+# Older layout only. Set to 1 to run a noise reducer over badly starved
+# audio. Off by default. It only engages below about 64 kbps a channel, so a normal
 # AC3 5.1 track at 448k is never touched. Leave it off unless you are
 # working with genuinely poor sources; it smears detail on anything else.
 audio_denoise = 0
@@ -526,16 +606,30 @@ audio_denoise = 0
 #
 # What happens to a file then follows from the cropped picture height:
 #   under 1080 lines   upscaled, and eligible for the AI upscaler
-#   exactly 1080       left alone, with a contrast adaptive sharpen
-#   over 1080          downscaled, which oversamples and is already sharp
+#   exactly 1080       left alone
+#   over 1080          passed through at its own size (target_res 2160,
+#                      the default); only over 2160 lines comes down to
+#                      2160. With target_res 1080: brought down to 1080.
 # A 1080p file with bars has less than 1080 lines of real picture, so it
 # gets upscaled like any other short source.
 
-# Contrast Adaptive Sharpen strength, 0 to 1. Only used where no rescale
-# happens, since a resize brings its own sharpness change. This is the
-# FidelityFX CAS algorithm, but ffmpeg runs it on the CPU, so it works
-# the same on any graphics card. 0 turns it off.
+# Contrast Adaptive Sharpen strength, 0 to 1. ANIMATION ONLY (0.296):
+# clean drawn lines go soft when they are upscaled, and this brings them
+# back. Animation is sharpened on every path - AI upscale, plain
+# upscale, exactly 1080, passed-through 4K - except one that brings the
+# picture DOWN, which is already crisp. Live action is never sharpened. This is
+# the FidelityFX CAS algorithm, but ffmpeg runs it on the CPU, so it
+# works the same on any graphics card. 0 turns it off.
 cas_strength = 0.30
+
+# What decides "animation" (0.296). auto: TMDB's genre for the film or
+# series (looked up once before the encode; needs tmdb_api_key and
+# metadata_enable), then the folder and file names (anime, animation,
+# animated, cartoon); anything still unknown is treated as live action.
+# animation or live forces the answer for every file in the batch - use
+# it for a folder you know is all one kind. The log's "content:" line
+# says what was decided and why.
+content_type = auto
 
 # Saturation lift for standard definition sources, 1.0 is unchanged.
 # This is a deliberate look change rather than a restoration, so keep it
@@ -597,6 +691,11 @@ sr_stabilise = 1
 # On the machine this was developed on the automatic choice picks S:,
 # which is the same disk that used to be set by hand below.
 # Example: sr_tmp_dir = C:\av1_scratch
+#
+# Set on the development machine (2026-10-24), where all scratch lives
+# under S:\SCRATCH: the run works in S:\SCRATCH\av1_scratch\s<pid>-<time>
+# and removes it when it ends. The installer builds blank this line, as
+# they do the TMDB key, so another machine still chooses for itself.
 sr_tmp_dir =
 
 # Choose the scratch disk automatically when sr_tmp_dir is blank.
@@ -729,27 +828,8 @@ sr_threads = 4:4:4
 # Much faster, noticeably softer. Leave at 0 for normal runs.
 no_sr = 0
 
-# Set to 1 to expand SDR sources into HDR10 color. Off by default
-# because it changes the look of every SDR file in the batch.
-sdr_to_hdr = 0
-
-# Saturation gain applied during that SDR->HDR expansion.
-#
-# HARD CEILING 1.30. This path may never boost saturation by more than
-# 30 percent, whatever is written here; anything higher is clamped, and
-# the floor is 0.25.
-#
-# 1.0 is neutral. MEASURED on Son of Batman with source and output both
-# at 10-bit, the expansion leaves encoded chroma at 0.99x - it does not
-# boost the data. What changes is that the file is tagged bt2020/PQ, so
-# a display renders it in HDR mode, where SDR-derived material looks
-# brighter and more saturated than the SDR original. Same data,
-# different rendering. Set this BELOW 1.0 to tame that.
-#
-# Measured response of the filter, relative chroma at each gain:
-#   1.00 = 1.00x      0.60 = 0.57x      0.40 = 0.36x
-#   0.50 = 0.47x      0.35 = 0.31x      0.30 = 0.26x
-#
-# Only applies when sdr_to_hdr is on. Ignored otherwise.
-sdr_to_hdr_saturation = 1.0
+# There is no SDR to HDR setting any more (removed in 0.293). SDR
+# sources are encoded as SDR; HDR10 and Dolby Vision sources keep their
+# own HDR, and HLG becomes HDR10 where libplacebo is available. An old
+# sdr_to_hdr line is ignored.
 

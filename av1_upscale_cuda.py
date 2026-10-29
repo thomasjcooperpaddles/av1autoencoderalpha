@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # =====================================================================
-# av1_upscale_cuda.py   V0.256   2026-08-17
+# av1_upscale_cuda.py   V0.298   2026-10-28
 #
 # Real-ESRGAN on CUDA, as a drop-in replacement for
 # realesrgan-ncnn-vulkan.
@@ -47,7 +47,7 @@ import sys
 import time
 from pathlib import Path
 
-VERSION = "0.256"
+VERSION = "0.298"
 
 MODEL_URLS = {
     "realesr-animevideov3":
@@ -204,8 +204,16 @@ def build_rrdb(num_feat=64, num_block=23, num_grow_ch=32):
     return RRDBNet()
 
 
-def load_model(name, weights, device, half=True, log=print):
-    """Build the right architecture and load its weights STRICTLY."""
+def load_model(name, weights, device, half=True, log=print,
+               channels_last=False):
+    """Build the right architecture and load its weights STRICTLY.
+
+    channels_last stores the weights (and so the activations) NHWC, which
+    is what the tensor cores want; PyTorch's default NCHW makes cuDNN
+    transpose around every convolution. MEASURED 2026-10-25 on the
+    5060 Ti over five kinds of picture: 1.38-1.73x on the model step with
+    the SAME distance from the fp32 truth as NCHW (max 1-2 levels apart).
+    """
     torch = _torch()
     kind, kw = MODEL_ARCH.get(name, (None, None))
     if kind is None:
@@ -239,7 +247,238 @@ def load_model(name, weights, device, half=True, log=print):
     net = net.to(device)
     if half and device.type == "cuda":
         net = net.half()
+    if channels_last and device.type == "cuda":
+        net = net.to(memory_format=torch.channels_last)
     return net
+
+
+# ---------------------------------------------------------------------
+# TensorRT engine (0.294; trialled 2026-10-25)
+# ---------------------------------------------------------------------
+# The same network and the same weights, compiled by TensorRT into one
+# engine for this card. MEASURED on the 5060 Ti against the shipping
+# PyTorch fp16 path, tile 896:
+#   realesr-general-x4v3   2.9-4.0x faster, 59.7-63.3 dB vs PROD,
+#                          about 3 dB further from fp32 truth than PROD
+#   realesr-animevideov3   2.8-4.2x faster, 63.4-67.8 dB vs PROD,
+#                          about 1 dB further from fp32 truth
+# TensorRT 11 networks are strongly typed: an fp16 network may use fp16
+# accumulation, and 11.x has no per-layer precision control to stop it
+# (10.x had one, but no 10.x build exists for Python 3.14). That is the
+# whole of the precision cost.
+#
+# RULES, each from this project's history:
+#  * The engine's largest input is tile + 2*pad, never the frame. An
+#    unbounded profile made one build take 11 GB of video memory - the
+#    2026-08-06 over-commit in a new form. Build memory is bounded by the
+#    workspace limit AND checked against free memory before building.
+#  * Its working memory comes from torch (USER_MANAGED), so the
+#    per-process ceiling (--vram-pct) covers it like every other
+#    allocation here. An OOM is the same catchable error, exit 3.
+#  * Only SRVGGNetCompact. RRDB at the pipeline's tile wants 4.3 GB of
+#    build workspace; it stays on PyTorch.
+#  * Anything that goes wrong - no TensorRT, a failed build, a corrupt
+#    cache, a patch outside the profile - falls back to PyTorch for that
+#    call or that run, and says so. The engine must never fail a file.
+TRT_PAD = 16
+# ONE engine per model, sized for the largest tile the pipeline allows
+# (sr_tile_max 896). The pipeline sizes its tile to the frame (704 for a
+# 708x480 picture, 608 for 630x480), and keying the engine on that tile
+# meant a fresh 20 s build for every new resolution. MEASURED (T02c): a
+# 928 engine runs a 640x480 patch exactly as fast as one built for it.
+# A tile above this (an explicit sr_tile override) gets its own engine.
+TRT_PROFILE_TILE = 896
+TRT_WORKSPACE_MB = 2048
+TRT_BUILD_HEADROOM_MB = 3072   # free memory required before a build
+
+
+def trt_supported(name):
+    return MODEL_ARCH.get(name, (None,))[0] == "srvgg"
+
+
+class TrtShapeError(ValueError):
+    pass
+
+
+class TrtNet:
+    """Callable like the torch module: y = net(x), x 1x3xHxW fp16 on cuda.
+
+    Raises TrtShapeError for a patch outside the engine's profile, so the
+    caller can run that one patch on PyTorch instead.
+    """
+
+    def __init__(self, engine, trt, device, info):
+        torch = _torch()
+        self.trt, self.engine, self.device, self.info = trt, engine, device, info
+        strat = trt.ExecutionContextAllocationStrategy.USER_MANAGED
+        self.ctx = engine.create_execution_context(strat)
+        need = int(engine.device_memory_size_v2)
+        # torch owns this buffer, so set_per_process_memory_fraction
+        # governs it: a ceiling that TensorRT could bypass is no ceiling
+        self.mem = torch.empty(max(need, 256), dtype=torch.uint8,
+                               device=device)
+        self.ctx.set_device_memory(self.mem.data_ptr(), need)
+        self.stream = torch.cuda.Stream(device)
+        lo, _opt, hi = engine.get_tensor_profile_shape("x", 0)
+        self.min_hw, self.max_hw = (lo[2], lo[3]), (hi[2], hi[3])
+        info["device_memory_mb"] = round(need / 1048576.0, 1)
+        # patches handed to the torch fallback; reported per chunk so a
+        # silent slide back to the slow path shows in the log
+        self.fallbacks = 0
+
+    def fits(self, h, w):
+        return (self.min_hw[0] <= h <= self.max_hw[0]
+                and self.min_hw[1] <= w <= self.max_hw[1])
+
+    def __call__(self, x):
+        torch = _torch()
+        h, w = int(x.shape[2]), int(x.shape[3])
+        if not self.fits(h, w):
+            self.fallbacks += 1
+            raise TrtShapeError("%dx%d outside the engine profile %s..%s"
+                                % (w, h, self.min_hw, self.max_hw))
+        x = x.half().contiguous()
+        self.ctx.set_input_shape("x", (1, 3, h, w))
+        y = torch.empty((1, 3, h * NATIVE_SCALE, w * NATIVE_SCALE),
+                        device=self.device, dtype=torch.half)
+        self.ctx.set_tensor_address("x", x.data_ptr())
+        self.ctx.set_tensor_address("y", y.data_ptr())
+        cur = torch.cuda.current_stream(self.device)
+        self.stream.wait_stream(cur)
+        if not self.ctx.execute_async_v3(self.stream.cuda_stream):
+            raise RuntimeError("TensorRT execute_async_v3 failed")
+        # x and y belong to the current stream's allocator; tell it the
+        # engine's stream used them, and make the caller wait for it
+        x.record_stream(self.stream)
+        y.record_stream(self.stream)
+        cur.wait_stream(self.stream)
+        return y
+
+
+def _sha16(path):
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()[:16]
+
+
+def load_trt(name, weights, device, tile, cache_dir, log=print):
+    """A TrtNet for this model and tile, from the cache or freshly built.
+
+    Returns (TrtNet or None, info dict). None means use PyTorch; info
+    says why. Never raises.
+    """
+    info = {"engine": "torch"}
+    torch = _torch()
+    if not trt_supported(name):
+        info["trt_skipped"] = "%s is not an SRVGG network" % name
+        return None, info
+    if tile <= 0:
+        info["trt_skipped"] = "untiled run; the engine is tile-bounded"
+        return None, info
+    try:
+        import tensorrt as trt
+    except Exception as e:
+        info["trt_skipped"] = "tensorrt not importable: %s" % e
+        return None, info
+    try:
+        import hashlib
+        cap = "sm_%d%d" % torch.cuda.get_device_capability(device)
+        gpu = torch.cuda.get_device_name(device)
+        side = max(tile, TRT_PROFILE_TILE) + 2 * TRT_PAD
+        key = "%s_%s_fp16_p%d_trt%s_%s" % (name, _sha16(weights), side,
+                                            trt.__version__, cap)
+        cache_dir = Path(cache_dir)
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        plan_p = cache_dir / (key + ".engine")
+        meta_p = cache_dir / (key + ".json")
+        info.update({"trt_version": trt.__version__, "engine_key": key})
+        lg = trt.Logger(trt.Logger.ERROR)
+        engine = None
+        if plan_p.exists() and meta_p.exists():
+            try:
+                meta = json.loads(meta_p.read_text(encoding="utf-8"))
+                b = plan_p.read_bytes()
+                if (meta.get("gpu") == gpu and meta.get("key") == key
+                        and meta.get("sha256")
+                        == hashlib.sha256(b).hexdigest()):
+                    engine = trt.Runtime(lg).deserialize_cuda_engine(b)
+                    info["engine_cached"] = engine is not None
+                else:
+                    info["engine_cache_rejected"] = "metadata mismatch"
+            except Exception as e:
+                info["engine_cache_rejected"] = "%s: %s" % (
+                    type(e).__name__, e)
+                engine = None
+        if engine is None:
+            free_b, _tot = torch.cuda.mem_get_info(device)
+            if free_b / 1048576.0 < TRT_BUILD_HEADROOM_MB:
+                info["trt_skipped"] = ("only %.0f MB free; a build needs %d"
+                                       % (free_b / 1048576.0,
+                                          TRT_BUILD_HEADROOM_MB))
+                return None, info
+            engine, build_s, plan = _build_trt(trt, lg, name, weights,
+                                               device, side)
+            if engine is None:
+                info["trt_skipped"] = "engine build failed"
+                return None, info
+            # all or nothing, like the weights download: a cut-short
+            # write must never be loaded as an engine
+            meta = {"key": key, "gpu": gpu, "model": name, "side": side,
+                    "built": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    "build_s": round(build_s, 1),
+                    "sha256": hashlib.sha256(plan).hexdigest()}
+            for p, data in ((plan_p, plan),
+                            (meta_p, json.dumps(meta, indent=1)
+                             .encode("utf-8"))):
+                part = p.with_name(p.name + ".part")
+                part.write_bytes(data)
+                os.replace(str(part), str(p))
+            info["engine_build_s"] = round(build_s, 1)
+            info["engine_cached"] = False
+        net = TrtNet(engine, trt, device, info)
+        info["engine"] = "tensorrt"
+        return net, info
+    except Exception as e:
+        info["engine"] = "torch"
+        info["trt_skipped"] = "%s: %s" % (type(e).__name__, e)
+        return None, info
+
+
+def _build_trt(trt, lg, name, weights, device, side):
+    """Export fp16 ONNX and build a strongly typed engine, 16..side."""
+    import io
+    torch = _torch()
+    net = load_model(name, weights, device, half=True)
+    buf = io.BytesIO()
+    x = torch.rand(1, 3, 64, 64, device=device).half()
+    torch.onnx.export(net, x, buf, dynamo=False, opset_version=17,
+                      input_names=["x"], output_names=["y"],
+                      dynamic_axes={"x": {2: "h", 3: "w"},
+                                    "y": {2: "H", 3: "W"}})
+    del net
+    torch.cuda.empty_cache()
+    b = trt.Builder(lg)
+    nw = b.create_network(
+        1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
+    ps = trt.OnnxParser(nw, lg)
+    if not ps.parse(buf.getvalue()):
+        return None, 0.0, None
+    cfg = b.create_builder_config()
+    cfg.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE,
+                              TRT_WORKSPACE_MB << 20)
+    pr = b.create_optimization_profile()
+    pr.set_shape("x", (1, 3, 16, 16), (1, 3, side, side), (1, 3, side, side))
+    cfg.add_optimization_profile(pr)
+    t = time.time()
+    plan = b.build_serialized_network(nw, cfg)
+    if plan is None:
+        return None, 0.0, None
+    plan = bytes(plan)
+    eng = trt.Runtime(lg).deserialize_cuda_engine(plan)
+    return eng, time.time() - t, plan
 
 
 # ---------------------------------------------------------------------
@@ -285,12 +524,17 @@ def gpu_resize(out, size):
 
 
 def upscale_one(net, img, device, tile, pad, half, scale=NATIVE_SCALE,
-                out_size=None):
+                out_size=None, channels_last=False, fallback=None):
     """Upscale a HxWx3 uint8 array. Tiled, with overlap to hide seams.
 
     out_size, when given, is the (width, height) actually wanted. The
     reduction from the network's native x4 happens on the device before
     the frame comes back - see gpu_resize.
+
+    net may be the torch module or a TrtNet. fallback, when given,
+    is the torch module that takes any patch a TrtNet cannot. With
+    channels_last the input is laid out NHWC to match a channels_last
+    module; the tiling arithmetic is unchanged either way.
     """
     torch = _torch()
     import numpy as np
@@ -299,11 +543,22 @@ def upscale_one(net, img, device, tile, pad, half, scale=NATIVE_SCALE,
     x = x.to(device).float().div_(255.0)
     if half and device.type == "cuda":
         x = x.half()
+    if channels_last and device.type == "cuda":
+        x = x.contiguous(memory_format=torch.channels_last)
+
+    def run(patch):
+        if fallback is not None:
+            try:
+                return net(patch)
+            except TrtShapeError:
+                return fallback(patch)
+        return net(patch)
+
     out = torch.zeros((1, 3, h * scale, w * scale), device=device,
                       dtype=x.dtype)
     if tile <= 0:
         with torch.no_grad():
-            out = net(x)
+            out = run(x)
     else:
         n_y = int(math.ceil(h / tile))
         n_x = int(math.ceil(w / tile))
@@ -317,7 +572,7 @@ def upscale_one(net, img, device, tile, pad, half, scale=NATIVE_SCALE,
                 py1, px1 = min(h, y1 + pad), min(w, x1 + pad)
                 patch = x[:, :, py0:py1, px0:px1]
                 with torch.no_grad():
-                    o = net(patch)
+                    o = run(patch)
                 # where the wanted region sits inside the padded output
                 ty0 = (y0 - py0) * scale
                 tx0 = (x0 - px0) * scale
@@ -375,6 +630,17 @@ def main(argv=None):
     ap.add_argument("--io-threads", type=int, default=0,
                     help="image decode/encode workers. 0 picks half the "
                          "cores")
+    # Both default OFF, so a hand run without them behaves exactly as
+    # the upscaler did before 0.294. The pipeline passes both (sr_engine,
+    # sr_channels_last in the config).
+    ap.add_argument("--engine", choices=("torch", "trt"), default="torch",
+                    help="trt: run the model as a TensorRT engine (SRVGG "
+                         "models, tiled runs, fp16). Anything it cannot do "
+                         "falls back to torch and says so in the metrics")
+    ap.add_argument("--channels-last", action="store_true",
+                    help="lay the torch model and its input out NHWC")
+    ap.add_argument("--trt-cache", default="",
+                    help="engine cache folder; default models_cuda\\trt_cache")
     a = ap.parse_args(argv)
     if not a.serve and not (a.indir and a.outdir):
         ap.error("-i and -o are required unless --serve is given")
@@ -423,14 +689,50 @@ def main(argv=None):
             return 2
         print("fetching %s" % url, file=sys.stderr)
         import urllib.request
-        urllib.request.urlretrieve(url, str(weights))
+        # ALL OR NOTHING. Downloaded straight to its final name, a fetch
+        # cut short left a truncated .pth that existed - so it was never
+        # fetched again - and failed every later start with
+        # "PytorchStreamReader failed reading zip archive", which the
+        # PyTorch and Hugging Face forums trace to exactly this: an
+        # incomplete download. The file only takes its real name once
+        # the whole of it has arrived.
+        part = weights.with_name(weights.name + ".part")
+        try:
+            urllib.request.urlretrieve(url, str(part))
+            os.replace(str(part), str(weights))
+        finally:
+            if part.exists():
+                try:
+                    part.unlink()
+                except OSError:
+                    pass
 
     t_load = time.time()
-    net = load_model(a.model, weights, device, half=not a.fp32)
-    t_load = time.time() - t_load
+    cl = bool(a.channels_last) and not a.fp32
+    net = load_model(a.model, weights, device, half=not a.fp32,
+                     channels_last=cl)
 
     tile = a.tile if a.tile > 0 else 0
     pad = 16 if tile else 0
+
+    # The TensorRT engine, when asked for and possible. The torch
+    # module stays loaded as the fallback for anything the engine cannot
+    # take, so the engine can never be the reason a chunk fails.
+    eng = {"engine": "torch", "channels_last": cl}
+    run_net, fallback = net, None
+    if a.engine == "trt":
+        if a.fp32:
+            eng["trt_skipped"] = "--fp32 asked for; the engine is fp16"
+        else:
+            cache = (Path(a.trt_cache) if a.trt_cache
+                     else mdir / "trt_cache")
+            trt_net, tinfo = load_trt(a.model, weights, device, tile, cache)
+            eng.update(tinfo)
+            if trt_net is not None:
+                run_net, fallback = trt_net, net
+    t_load = time.time() - t_load
+    if eng.get("trt_skipped"):
+        print("tensorrt not used: %s" % eng["trt_skipped"], file=sys.stderr)
 
     def run_batch(indir, outdir):
         """One folder of frames in, one folder out. Returns metrics.
@@ -440,17 +742,27 @@ def main(argv=None):
         MEASURED at 3.2 s of a 36.3 s chunk, which over 447 chunks of one
         film is about 24 minutes of importing the same library.
         """
-        return _batch(net, device, torch, np, Image, indir, outdir, a,
-                      tile, pad, vram_pct, t_load)
+        if fallback is not None:
+            run_net.fallbacks = 0     # per job, not per process
+        m = _batch(run_net, device, torch, np, Image, indir, outdir, a,
+                   tile, pad, vram_pct, t_load,
+                   channels_last=(cl and fallback is None),
+                   fallback=fallback)
+        m.update(eng)
+        if fallback is not None:
+            m["trt_fallback_patches"] = getattr(run_net, "fallbacks", 0)
+        return m
 
     if a.serve:
         # SERVE MODE. One job per line on stdin, "indir<TAB>outdir", one
         # JSON metrics line per job on stdout. EOF or a blank line ends
         # it. The model, the CUDA context and cudnn's autotuning all
         # survive between jobs, which is the whole point.
-        print(json.dumps({"ready": True, "version": VERSION,
-                          "device": torch.cuda.get_device_name(device),
-                          "seconds_load": round(t_load, 3)}), flush=True)
+        hello = {"ready": True, "version": VERSION,
+                 "device": torch.cuda.get_device_name(device),
+                 "seconds_load": round(t_load, 3)}
+        hello.update(eng)
+        print(json.dumps(hello), flush=True)
         rc = 0
         for line in sys.stdin:
             line = line.strip()
@@ -487,7 +799,7 @@ def main(argv=None):
 
 
 def _batch(net, device, torch, np, Image, indir, outdir, a, tile, pad,
-           vram_pct=98.0, load_s=0.0):
+           vram_pct=98.0, load_s=0.0, channels_last=False, fallback=None):
     """Upscale every frame in indir into outdir. See run_batch."""
     t_start = time.time()
     outdir.mkdir(parents=True, exist_ok=True)
@@ -569,7 +881,8 @@ def _batch(net, device, torch, np, Image, indir, outdir, a, tile, pad,
                         max(1, int(round(img.shape[0] * a.scale))))
             t0 = time.time()
             out = upscale_one(net, img, device, tile, pad, not a.fp32,
-                              out_size=want)
+                              out_size=want, channels_last=channels_last,
+                              fallback=fallback)
             torch.cuda.synchronize(device)
             t_infer += time.time() - t0
             pending.append(sv.submit(

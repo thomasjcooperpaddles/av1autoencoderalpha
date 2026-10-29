@@ -1,5 +1,5 @@
 {
- "src": "P:/2_Storage/Film and TV/DownConvert/AVI_Files_For_Conversion",
+ "src": "P:/2_Storage/Film and TV/Movies",
  "dst": "P:/2_Storage/Film and TV/DownConvert/Output",
  "limit": "0",
  "minfree": "20",
@@ -7,7 +7,7 @@
  "no_subs": false,
  "encoder": "nvenc",
  "sr_strength": "50",
- "audio_mode": "opus",
+ "audio_mode": "auto",
  "log_mode": "Output folder",
  "log_custom": ""
 }

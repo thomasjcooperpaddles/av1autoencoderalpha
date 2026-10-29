@@ -228,9 +228,13 @@ class Scanner(object):
             why.append("year %s in the name against %s in TMDB" % (py, ty))
         runtime = meta.get("runtime") or 0
         if runtime and info.get("dur"):
-            if not self.MD.runtime_agrees(info["dur"], runtime):
-                why.append("runtime %.0f min against TMDB's %s min"
-                           % (info["dur"] / 60.0, runtime))
+            # runtime_agrees() returns (ok, note), and a tuple is always
+            # true, so `if not runtime_agrees(...)` could never fire: this
+            # tool has never once reported a runtime disagreement. Read
+            # the verdict, and say what kind of disagreement it is.
+            rclass, note = self.MD.runtime_class(info["dur"], runtime)
+            if rclass != "match":
+                why.append("runtime: %s" % note)
         if not py and parsed.get("kind") == "movie":
             why.append("no year in the filename to confirm against")
         return why
@@ -508,11 +512,13 @@ class App(object):
                                  "ffmpeg and ffprobe must be on PATH.")
             return
         import tempfile
+        # the same scratch area as the pipeline when its config names one
+        scratch = read_config_key("sr_tmp_dir") or tempfile.gettempdir()
         opts = {"verify": self.verify.get(),
                 "overwrite": bool(self.overwrite.get()),
                 "dry": bool(self.dry.get()),
                 "samples": getattr(MD, "VERIFY_SAMPLES", 24),
-                "tmp": Path(tempfile.gettempdir()) / "av1_meta_tool"}
+                "tmp": Path(scratch) / "av1_meta_tool"}
         opts["tmp"].mkdir(parents=True, exist_ok=True)
         self.stop_flag.clear()
         self.b_run.configure(state="disabled")

@@ -26,9 +26,28 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import ttk, filedialog, messagebox
 
-APP_TITLE = "AV1 Pipeline V0.24"
 HERE = Path(__file__).resolve().parent
 PIPELINE = HERE / "av1_pipeline_v0_1.py"
+
+
+def _pipeline_version():
+    """The version of the pipeline this window will actually run.
+
+    Read from the pipeline file beside this one, because that is the
+    engine every Start launches. The title used to be a string typed in
+    here by hand, and it said "V0.24" from 0.24 through 0.270 - thirty
+    versions of a window announcing the wrong one.
+    """
+    try:
+        m = re.search(r'^VERSION = "([0-9.]+)"',
+                      PIPELINE.read_text(encoding="utf-8", errors="replace"),
+                      re.M)
+        return m.group(1) if m else "?"
+    except OSError:
+        return "?"
+
+
+APP_TITLE = "AV1 Pipeline V%s" % _pipeline_version()
 SETTINGS = HERE / "gui_settings.json"
 CONFIG = HERE / "av1_pipeline_config.txt"
 LOG_CAP_LINES = 4000
@@ -42,9 +61,9 @@ SR_MODELS = ["realesr-animevideov3", "realesr-general-x4v3",
 LOG_MODES = ["Output folder", "Software folder", "Custom"]
 ENCODERS = ["auto", "nvenc", "svtav1"]
 AUDIO_MODES = ["auto", "copy", "opus", "aac"]
-# Lines of actual picture to target. 1080p first because it is the
-# standard and the default; 4K is opt-in and only does anything when the
-# source is already close to 4K.
+# Lines of actual picture to target. 4K is the default since 0.297: a
+# picture taller than 1080 lines passes through at its own size (0.298);
+# everything at or under 1080 lines finishes at 1080p either way.
 TARGET_RES = ["1080p", "4K"]
 TARGET_RES_FLAG = {"1080p": "1080", "4K": "2160"}
 
@@ -57,15 +76,19 @@ TARGET_RES_FLAG = {"1080p": "1080", "4K": "2160"}
 #
 # Precedence, lowest to highest: these constants, then
 # av1_pipeline_config.txt, then gui_settings.json. Note that the last of
-# those is deliberately NOT consulted for no_sr and sdr_to_hdr; see
-# load_settings for why.
+# those is deliberately NOT consulted for no_sr; see load_settings for
+# why.
 DEFAULT_SR_MODEL = "realesr-general-x4v3"
 DEFAULT_ENCODER = "nvenc"
-DEFAULT_AUDIO_MODE = "opus"
-# 1080p, as instructed. Like no_sr and sdr_to_hdr this is library-wide
-# policy, so it comes from the config on every launch and is NOT
-# persisted to gui_settings.json.
-DEFAULT_TARGET_RES = "1080p"
+# auto since 0.297 (Tom, 2026-10-28: "use less compression for the audio;
+# don't attempt to save space here"): the original tracks are the master,
+# copied untouched; only the boosted a1 is encoded. It was opus (08-03).
+DEFAULT_AUDIO_MODE = "auto"
+# 4K since 0.297 (Tom, 2026-10-28: "4k sources mean produce a 4k
+# output"); above 1080 lines is pass-through (0.298). Like
+# no_sr this is library-wide policy, so it comes from the config on
+# every launch and is NOT persisted to gui_settings.json.
+DEFAULT_TARGET_RES = "4K"
 
 # log line readers for the status bar
 RE_FILE = re.compile(r"\[(\d+)/(\d+)\]\s+(.+?)\s+\(")
@@ -122,8 +145,6 @@ def build_args(py, pipeline, s):
         a.append("--retry-failed")
     if s.get("no_sr"):
         a.append("--no-sr")
-    if s.get("sdr_to_hdr"):
-        a.append("--sdr-to-hdr")
     tr = TARGET_RES_FLAG.get((s.get("target_res") or "").strip())
     if tr:
         a += ["--target-res", tr]
@@ -305,19 +326,21 @@ TIPS = {
            "Only used on sources under 1080 lines. Anything already "
            "1080 or larger ignores this.",
 
-"audio": "What happens to the audio track.\n\n"
-         "auto: keep the original stream untouched when it is already "
-         "a codec every player handles (AC3, E-AC3, AAC, DTS, TrueHD, "
-         "FLAC, MP3, Opus, PCM), and convert anything more awkward to "
-         "Opus. Loses nothing on a normal rip.\n"
-         "copy: never re-encode. Truest to the source.\n"
-         "opus: always convert to Opus. Best quality for the size of "
-         "any current lossy codec, and handles surround properly.\n"
-         "aac: always convert to AAC.\n\n"
+"audio": "What happens to the ORIGINAL audio tracks.\n\n"
+         "The layout is fixed: a1 English dialogue-boosted stereo "
+         "(always Opus, the default track), a2 English original, a3 "
+         "Japanese original. This choice decides what a2 and a3 are.\n\n"
+         "auto: the master itself, copied untouched, when it is a codec "
+         "every player handles (AC3, E-AC3, AAC, DTS and DTS-HD MA, "
+         "TrueHD, FLAC, MP3, Opus, PCM); lossless FLAC for anything more "
+         "awkward. Nothing is lost. The default.\n"
+         "copy: the same, but copies even an awkward codec.\n"
+         "opus: re-encode the originals to Opus. Much smaller, lossy.\n"
+         "aac: re-encode the originals to AAC.\n\n"
          "Re-encoding audio that is already lossy loses a little every "
          "time, so copying is the honest answer when the source codec "
-         "is fine. Surround is kept as surround; turn on audio_downmix "
-         "in the config file if you actually want stereo.",
+         "is fine. Surround is kept as surround; a1 is already the "
+         "stereo downmix.",
 
 "srstrength": "How much of the AI upscale to keep, 0 to 100.\n\n"
               "The upscaler looks at one frame at a time with no memory "
@@ -351,31 +374,19 @@ TIPS = {
           "Ticking this skips that step entirely. Subtitle tracks "
           "already in the source are still carried across untouched.",
 
-"sdrhdr": "SDR means standard dynamic range, HDR means high dynamic "
-          "range. This expands an SDR source into HDR10 colour.\n\n"
-          "It is a mathematical expansion, not real HDR mastering. It "
-          "changes the look of every SDR file in the batch, so try it "
-          "on one file with Limit set to 1 before running it on many.\n\n"
-          "Needs a working Vulkan driver. If the startup check finds it "
-          "will not run, the option is switched off for that run and "
-          "the log says so.\n\n"
-          "This box starts from sdr_to_hdr in av1_pipeline_config.txt "
-          "every time the window opens, and a change here applies to "
-          "this run only. To change it for good, edit the config file.",
-
 "targetres": "How many lines of actual picture to aim for. Bars are "
              "never counted, so a letterboxed film is measured on the "
              "picture inside them.\n\n"
-             "1080p is the standard and the default.\n\n"
-             "4K only produces a 4K master when the source is already "
-             "close to 4K. A DVD or a 1080p Blu-ray in a 4K batch is "
-             "still finished at 1080p - the AI upscaler never aims "
-             "above 1080 lines, because inventing 4K detail from a "
-             "smaller source bakes in artifacts permanently.\n\n"
-             "A 4K source whose picture is within 10 percent of 2160 "
-             "lines is brought up to meet it. A wider film, such as a "
-             "2.39:1 scope title at 1608 lines, keeps its own pixels "
-             "rather than being stretched.\n\n"
+             "4K is the default: any picture taller than 1080 lines "
+             "once the bars are off passes through at its own size - "
+             "a 4K film stays 4K, a 2.39:1 scope title keeps its 1608 "
+             "lines, a 1440p source stays 1440p. Only a picture taller "
+             "than 2160 lines comes down to 2160. 1080p brings every "
+             "source to 1080, taller ones included.\n\n"
+             "Nothing is scaled up past 1080 lines. A DVD or a 1080p "
+             "Blu-ray is still finished at 1080p - the AI upscaler "
+             "never aims above 1080 lines, because inventing 4K detail "
+             "from a smaller source bakes in artifacts permanently.\n\n"
              "4K masters aim to stay under 10 GB, but picture quality "
              "wins: if holding the quality floor means going over, the "
              "file goes over and the log says so.\n\n"
@@ -387,9 +398,13 @@ TIPS = {
          "Largest file goes first, on purpose: big files take longest "
          "and tell you most about whether the settings are right.",
 
-"stop": "Stop after the current file finishes what it is doing.\n\n"
-        "Nothing is lost. The journal remembers what completed, so "
-        "pressing Start again picks up where this left off.",
+"stop": "Stop the run NOW. The pipeline and everything it started "
+        "(ffmpeg, the upscaler) are ended at once; it does not wait for "
+        "the current file.\n\n"
+        "Finished files are kept. The journal remembers what completed, "
+        "so pressing Start again picks up where this left off - the file "
+        "that was in progress starts again from the beginning, and the "
+        "next run clears the working files it left behind.",
 
 "selftest": "Run the program's internal checks.\n\n"
             "Touches no files and needs no GPU. Takes about a second. "
@@ -431,7 +446,6 @@ class App:
         self.analyze = tk.BooleanVar(value=False)
         self.retry = tk.BooleanVar(value=False)
         self.no_sr = tk.BooleanVar(value=False)
-        self.sdr_to_hdr = tk.BooleanVar(value=False)
         self.no_subs = tk.BooleanVar(value=False)
         self.force = tk.BooleanVar(value=False)
         self.limit = tk.StringVar(value="0")
@@ -538,9 +552,6 @@ class App:
         tip(ttk.Checkbutton(skips, text="Skip SR (lanczos fallback)",
                             variable=self.no_sr), TIPS["nosr"]
             ).pack(side="left")
-        tip(ttk.Checkbutton(skips, text="SDR to HDR",
-                            variable=self.sdr_to_hdr), TIPS["sdrhdr"]
-            ).pack(side="left", padx=12)
         tip(ttk.Checkbutton(skips, text="Skip generate subtitles",
                             variable=self.no_subs), TIPS["nosubs"]
             ).pack(side="left", padx=12)
@@ -669,7 +680,7 @@ class App:
         if extra is None:
             s = {"src": self.src.get().strip(), "dst": self.dst.get().strip(),
                  "analyze": self.analyze.get(), "retry": self.retry.get(),
-                 "no_sr": self.no_sr.get(), "sdr_to_hdr": self.sdr_to_hdr.get(),
+                 "no_sr": self.no_sr.get(),
                  "no_subs": self.no_subs.get(),
                  "target_res": self.target_res.get(),
                  "force": self.force.get(), "sr_model": self.sr_model.get(),
@@ -815,10 +826,11 @@ class App:
         self.sr_strength.set(str(cfg.get("sr_strength", "50")))
         am = (cfg.get("audio_mode") or DEFAULT_AUDIO_MODE).strip().lower()
         self.audio_mode.set(am if am in AUDIO_MODES else DEFAULT_AUDIO_MODE)
-        # no_sr and sdr_to_hdr are library-wide policy rather than
-        # per-run choices, so av1_pipeline_config.txt is their only
-        # home. They are read here and deliberately NOT read back from
-        # gui_settings.json further down.
+        # no_sr is library-wide policy rather than a per-run choice,
+        # so av1_pipeline_config.txt is its only home. It is read here
+        # and deliberately NOT read back from gui_settings.json further
+        # down. (SDR to HDR, which once sat beside it, was removed in
+        # 0.293.)
         #
         # The reasoning is empirical: that file is rewritten every time
         # the window closes, so a box ticked once for a single file
@@ -828,12 +840,14 @@ class App:
         # explicitly not to. Settings the operator owns per run stay
         # saved; settings that define the library do not.
         self.no_sr.set(as_bool(cfg.get("no_sr")))
-        self.sdr_to_hdr.set(as_bool(cfg.get("sdr_to_hdr")))
         # target_res joins them for the same reason. Which resolution the
         # library is mastered at is not a per-run preference, and a 4K
         # batch left selected would quietly upgrade every later run.
         tr = re.sub(r"[^0-9]", "", str(cfg.get("target_res", "")))
-        self.target_res.set("4K" if tr == "2160" else DEFAULT_TARGET_RES)
+        # an explicit 1080 in the config must still read as 1080p now
+        # that the default is 4K
+        self.target_res.set("4K" if tr == "2160" else
+                            "1080p" if tr == "1080" else DEFAULT_TARGET_RES)
         # the config key is the positive form, the checkbox the negative
         self.no_subs.set(not as_bool(cfg.get("subs_generate"), True))
         # a log_dir in the config shows up as Custom unless it is blank
@@ -856,7 +870,7 @@ class App:
             saved = s.get("sr_model", self.sr_model.get())
             self.sr_model.set(saved if saved in SR_MODELS
                               else DEFAULT_SR_MODEL)
-            # no_sr, sdr_to_hdr and target_res are deliberately absent
+            # no_sr and target_res are deliberately absent
             # here. they come from the config file and nowhere else, so
             # ticking a box for one run can never quietly become the
             # standing setting for the whole library.
@@ -878,8 +892,8 @@ class App:
     def save_settings(self):
         """Persist the operator's per-run choices to gui_settings.json.
 
-        Note what is absent: no_sr, sdr_to_hdr and target_res are not
-        written. All three are library-wide policy owned by
+        Note what is absent: no_sr and target_res are not written.
+        Both are library-wide policy owned by
         av1_pipeline_config.txt, and persisting them here is what
         allowed a box ticked for one file to quietly govern every
         subsequent batch.
@@ -893,7 +907,7 @@ class App:
                 {"src": self.src.get(), "dst": self.dst.get(),
                  "limit": self.limit.get(), "minfree": self.minfree.get(),
                  "sr_model": self.sr_model.get(),
-                 # no_sr, sdr_to_hdr and target_res are NOT saved. they
+                 # no_sr and target_res are NOT saved. they
                  # belong to av1_pipeline_config.txt; writing them here
                  # is what let a one-off tick outlive the run that
                  # wanted it.

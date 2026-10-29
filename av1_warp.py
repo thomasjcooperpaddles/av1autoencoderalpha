@@ -96,7 +96,7 @@ SANITY_TOTAL_GAP_SEC = 30.0  # total silence inserted mid-film
 # Moves with av1_pipeline_v0_1.VERSION, which selftest enforces. This
 # tool rewrites finished files by hand, so a report from it has to say
 # which build produced the rewrite.
-VERSION = "0.256"
+VERSION = "0.298"
 
 
 def _run(cmd, timeout=None):
@@ -885,6 +885,28 @@ def conform(ffmpeg, ffprobe, mkvmerge, out_path, src_path, workdir,
             "backup": str(bak)}
 
 
+def default_workdir():
+    """Where a hand-run conform keeps its working files.
+
+    The pipeline config's sr_tmp_dir when it names a folder, so this
+    tool works in the same scratch area as the pipeline; otherwise the
+    system temp folder. It used to be a fixed S:\\temp, which is one
+    machine's disk and not even that machine's scratch folder any more.
+    """
+    cfg = Path(__file__).resolve().parent / "av1_pipeline_config.txt"
+    try:
+        for raw in cfg.read_text(encoding="utf-8").splitlines():
+            line = raw.split("#", 1)[0].strip()
+            if "=" in line:
+                k, v = line.split("=", 1)
+                if k.strip().lower() == "sr_tmp_dir" and v.strip():
+                    return Path(v.strip()) / "av1_warp"
+    except OSError:
+        pass
+    import tempfile
+    return Path(tempfile.gettempdir()) / "av1_warp"
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(
         description="Conform a rendered file's audio to its master's "
@@ -894,7 +916,9 @@ def main(argv=None):
     ap.add_argument("--step", type=float, default=DEFAULT_STEP)
     ap.add_argument("--src-astream", default="a:0")
     ap.add_argument("--langs", default="eng,en")
-    ap.add_argument("--workdir", default=r"S:\temp")
+    ap.add_argument("--workdir", default="",
+                    help="working folder; default: the pipeline config's "
+                         "sr_tmp_dir\\av1_warp, else the system temp folder")
     ap.add_argument("--apply", action="store_true",
                     help="write the conformed file; default is measure only")
     a = ap.parse_args(argv)
@@ -904,8 +928,9 @@ def main(argv=None):
     if not ff or not fp:
         print("ffmpeg/ffprobe not found on PATH")
         return 2
+    work = (Path(a.workdir) / "warp") if a.workdir else default_workdir()
     res = conform(ff, fp, mm, a.output, a.source,
-                  Path(a.workdir) / "warp", a.step, a.src_astream,
+                  work, a.step, a.src_astream,
                   tuple(x.strip().lower()
                         for x in a.langs.split(",") if x.strip()),
                   a.apply, print)

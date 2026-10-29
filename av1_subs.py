@@ -40,7 +40,7 @@ NOWIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 import urllib.request
 
 # Moves with av1_pipeline_v0_1.VERSION, which selftest enforces.
-VERSION = "0.256"
+VERSION = "0.298"
 
 NET_TIMEOUT = 60
 # Whisper needs a ggml model from whisper.cpp. Bigger is better and
@@ -179,6 +179,44 @@ def clamp_srt(path, duration, log=None):
     return dropped + trimmed
 
 
+def shift_srt(path, seconds, log=None):
+    """Move every cue by `seconds` (positive = later), in place.
+
+    A transcript's times are counted from the first sample of the audio
+    it was made from, and a WAV has no way to record that this audio
+    starts anywhere but zero. MEASURED 2026-10-21: an English track that
+    starts 3.000 s into the film gave a transcription WAV with a beep at
+    2.000 s where the film has it at 5.000 s - so every generated cue
+    landed early by the track's start offset (Turning Red 3.0 s,
+    Spider-Verse 2.4 s). This puts the cues back on the film's clock.
+    A cue pushed below zero is clamped there.
+
+    Returns:
+        int: cues moved; 0 when there was nothing to do.
+    """
+    if not seconds or abs(seconds) < 0.001:
+        return 0
+    try:
+        cues = parse_srt(path.read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        return 0
+    out = []
+    n = 0
+    for idx, timing, body in cues:
+        m = SRT_TIME.search(timing)
+        if m:
+            g = m.groups()
+            timing = "%s --> %s" % (_s2t(_t2s(*g[0:4]) + seconds),
+                                    _s2t(_t2s(*g[4:8]) + seconds))
+            n += 1
+        out.append((idx, timing, body))
+    write_srt(out, path)
+    if log:
+        log.info("      transcript moved %+.3f s onto the film's clock (the "
+                 "audio track starts there)" % seconds)
+    return n
+
+
 def drop_trailing_repeats(path, log=None, run=3):
     """Strip a run of identical cues from the end of a transcript.
 
@@ -262,6 +300,20 @@ def enhance_filter(layout, centre=ENHANCE_CENTRE, enhance=ENHANCE_DIALOGUE,
     return ",".join(chain)
 
 
+class SubtitleError(RuntimeError):
+    """Subtitle generation hit an ERROR, as opposed to finding nothing.
+
+    The distinction the pipeline could not make for its first 0.26
+    versions. "whisper ran and the film has no speech" is a normal
+    answer and is still returned as None. "the audio could not be
+    extracted", "every whisper attempt exited non-zero" and "every
+    translation batch failed" are not answers at all, and used to be
+    logged as warnings while the film was finished without the
+    subtitles it should have had. They raise this, and the pipeline
+    fails the file at stage "subtitles".
+    """
+
+
 def make_asr_wav(ffmpeg, src, stream_idx, filt, out_wav, log=None):
     # whisper wants 16 kHz mono PCM; anything else it resamples itself
     cmd = [ffmpeg, "-hide_banner", "-nostdin", "-y", "-v", "error",
@@ -278,12 +330,18 @@ def make_asr_wav(ffmpeg, src, stream_idx, filt, out_wav, log=None):
             if log:
                 log.warning("    asr audio extract failed: %s"
                             % (r.stderr or "")[-300:])
-            return None
+            raise SubtitleError(
+                "could not extract audio stream #%s for transcription: %s"
+                % (stream_idx, (r.stderr or "").strip()[-300:]))
         return out_wav
+    except SubtitleError:
+        raise
     except Exception as e:
         if log:
             log.warning("    asr audio extract failed: %s" % e)
-        return None
+        raise SubtitleError(
+            "could not extract audio stream #%s for transcription: %s: %s"
+            % (stream_idx, type(e).__name__, e))
 
 
 # ---------------------------------------------------------------------
@@ -341,12 +399,25 @@ def esc_filter_path(pth):
     Git Bash rewrites anything that looks like a POSIX path and turns
     C\\:/x into nonsense that reads as an ffmpeg failure):
 
-        model=C\\:/ProgramData/...      WORKS
-        model='C\\:/ProgramData/...'    WORKS
-        model=C\\\\:/ProgramData/...    FAILS - one layer short
-        model='C\\:/ProgramData/...'    FAILS - quoting alone is not enough
+    (this docstring is not a raw string, so every backslash below is
+    written twice; count them in pairs)
 
-    With one backslash every absolute-path attempt failed with
+        unquoted, TWO backslashes     model=C\\\\:/ProgramData/...     WORKS
+        unquoted, one backslash       model=C\\:/ProgramData/...      FAILS
+        quoted,   ONE backslash       model='C\\:/ProgramData/...'    WORKS
+        quoted,   two backslashes     model='C\\\\:/ProgramData/...'   FAILS
+        quoted,   no backslash        model='C:/ProgramData/...'     FAILS
+
+    Re-measured 2026-10-13 after the month-long run, because the table
+    that stood here said the quoted form took two as well. It does not:
+    quotes make the text literal for the filtergraph parser, so both
+    backslashes reach the option parser, the first escapes the second,
+    and the colon arrives bare. whisper_srt's "quoted absolute model
+    path" attempt was built from this function and so failed every time
+    it was reached, with "No option name near '/ProgramData/...'". The
+    quoted form has its own function below, quote_filter_path.
+
+    With one backslash UNQUOTED every absolute-path attempt failed with
     "No option name near '/ProgramData/whisper/...'", so two of the three
     fallbacks in whisper_srt could never work and only the bare-name form
     ever transcribed anything. The colon is also why the destination has
@@ -357,6 +428,18 @@ def esc_filter_path(pth):
     """
     s = str(pth).replace("\\", "/")
     return s.replace("'", "\\'").replace(":", "\\\\:")
+
+
+def quote_filter_path(pth):
+    """A path as a SINGLE-QUOTED ffmpeg filter option value.
+
+    The other of the two forms that parse (see esc_filter_path): inside
+    quotes the colon takes ONE backslash. A quote cannot appear inside a
+    quoted string at all, so one in the path closes the quote, is
+    escaped, and reopens it - the form ffmpeg's own documentation gives.
+    """
+    s = str(pth).replace("\\", "/")
+    return "'" + s.replace("'", "'\\''").replace(":", "\\:") + "'"
 
 
 def find_vad_model(model_dir):
@@ -398,6 +481,11 @@ def find_vad_model(model_dir):
 def whisper_srt(ffmpeg, wav, model, lang, out_srt, use_gpu=True,
                 queue=0, log=None, timeout=21600, vad_model=None):
     """Transcribe wav to out_srt. Returns the path, or None.
+
+    None means whisper RAN and found nothing usable - silence, music, a
+    film with no dialogue. That is a result. If no attempt ran cleanly
+    at all, SubtitleError is raised instead: that is a failure, and the
+    caller must not carry on as though the film had no speech.
 
     The filter argument parser treats ':' as its option separator, so a
     Windows path like C:/... has to be escaped and that escaping has
@@ -471,7 +559,7 @@ def whisper_srt(ffmpeg, wav, model, lang, out_srt, use_gpu=True,
                            esc_filter_path(out_srt), vabs),
                      str(out_srt.parent), out_srt))
     attempts.append(("quoted absolute model path",
-                     build("'" + esc_filter_path(model) + "'",
+                     build(quote_filter_path(model),
                            out_srt.name, vabs),
                      str(out_srt.parent), out_srt))
     if vad:
@@ -482,6 +570,7 @@ def whisper_srt(ffmpeg, wav, model, lang, out_srt, use_gpu=True,
                          str(model.parent), model.parent / out_srt.name))
 
     last = ""
+    ran_clean = False
     for name, af, workdir, produced in attempts:
         if log:
             log.info("      whisper attempt: %s" % name)
@@ -506,24 +595,120 @@ def whisper_srt(ffmpeg, wav, model, lang, out_srt, use_gpu=True,
                 log.warning("      rc=%s" % r.returncode)
                 for line in err.splitlines()[:12]:
                     log.warning("      ffmpeg: %s" % line[:200])
+            # the bare-names attempts write into the model folder; a
+            # failed one must not leave its partial transcript there
+            if produced != out_srt:
+                try:
+                    produced.unlink(missing_ok=True)
+                except OSError:
+                    pass
             continue
+        # Exit 0 is NOT proof whisper ran. In af_whisper.c a failing
+        # whisper_full() logs "Failed to process audio with whisper.cpp"
+        # and RETURNS - run_transcription() is void, so the error never
+        # reaches the exit code. See whisper_failed_inside for when that
+        # actually loses speech and when the filter recovers it.
+        broke = whisper_failed_inside(r.stderr)
+        if not broke and whisper_fail_count(r.stderr) == 1 and log:
+            log.warning("      whisper failed once inside the filter and "
+                        "the retained audio was transcribed on the next "
+                        "call; the transcript is complete")
+        if broke:
+            last = broke
+            # a partial transcript must not be picked up as a result
+            try:
+                produced.unlink(missing_ok=True)
+            except OSError:
+                pass
+            if log:
+                log.warning("      exit 0, but whisper failed inside the "
+                            "filter: %s" % broke[:200])
+            continue
+        ran_clean = True
         if produced != out_srt and produced.exists():
             try:
                 produced.replace(out_srt)
             except Exception:
                 import shutil as _sh
-                _sh.copy2(str(produced), str(out_srt))
-                produced.unlink(missing_ok=True)
+                try:
+                    _sh.copy2(str(produced), str(out_srt))
+                finally:
+                    # moved or not, it never stays in the model folder
+                    produced.unlink(missing_ok=True)
         if out_srt.exists() and srt_is_useful(out_srt):
             if log:
                 log.info("      whisper succeeded via %s" % name)
             return out_srt
         if log:
-            log.warning("      produced nothing usable")
+            log.info("      ran cleanly and produced nothing usable")
         last = "no usable subtitles produced"
+    if ran_clean:
+        # whisper worked; there was nothing there to transcribe
+        if log:
+            log.info("    whisper found no usable speech in this audio")
+        return None
     if log:
         log.warning("    whisper could not transcribe: %s" % last[:200])
-    return None
+    raise SubtitleError(
+        "whisper failed on every attempt (%d tried): %s"
+        % (len(attempts), whisper_error_line(last)))
+
+
+# What af_whisper.c (ffmpeg master, read 2026-10-21) does after a failed
+# whisper_full(), which ffmpeg's exit code never shows:
+#   - run_transcription() returns WITHOUT consuming the buffer, so the
+#     same audio is transcribed again on the next call. One failure
+#     followed by a success loses nothing.
+#   - a SECOND failure in a row is followed by a memcpy past the end of
+#     the buffer (it is bounded only by transcription succeeding), so
+#     the run can no longer be trusted.
+#   - a failure on the final flush at EOF is never retried, and uninit()
+#     then logs "Remaining audio buffer N samples (N seconds) after
+#     stopping" - speech that was never transcribed.
+#   - "failed to detect VAD" drops nothing: the audio stays queued and is
+#     transcribed by the next full-queue pass. It is NOT a failure.
+WHISPER_FAILED_LINE = "failed to process audio with whisper.cpp"
+_WHISPER_LEFTOVER = re.compile(r"remaining audio buffer\s+(\d+)\s+samples",
+                               re.I)
+
+
+def whisper_fail_count(err):
+    """How many times whisper_full failed inside one ffmpeg run."""
+    return sum(1 for x in (err or "").splitlines()
+               if WHISPER_FAILED_LINE in x.lower())
+
+
+def whisper_failed_inside(err):
+    """Why an exit-0 whisper run lost speech, or "" if it did not.
+
+    Lost: audio left untranscribed at the end, or two or more failures
+    (see above). A single failure the filter recovered from is not.
+    """
+    lines = (err or "").splitlines()
+    for x in lines:
+        m = _WHISPER_LEFTOVER.search(x)
+        if m and int(m.group(1)) > 0:
+            return x.strip()[:300]
+    n = whisper_fail_count(err)
+    if n >= 2:
+        last = [x for x in lines if WHISPER_FAILED_LINE in x.lower()][-1]
+        return "%s (%d times)" % (last.strip()[:250], n)
+    return ""
+
+
+def whisper_error_line(err):
+    """The line of an ffmpeg stderr that says what went wrong.
+
+    Not its first line, which is the input banner - the old message
+    quoted "Guessed Channel Layout: mono" as the reason every time.
+    """
+    lines = [x.strip() for x in (err or "").splitlines() if x.strip()]
+    for want in ("error", "no option", "failed", "invalid", "cannot",
+                 "unable", "not found"):
+        for x in lines:
+            if want in x.lower():
+                return x[:300]
+    return (lines[-1] if lines else "no error text")[:300]
 
 
 # ---------------------------------------------------------------------
@@ -848,7 +1033,9 @@ def translate_srt(in_srt, out_srt, target, provider, key, endpoint="",
     except Exception as e:
         if log:
             log.warning("    could not read source subtitles: %s" % e)
-        return None
+        raise SubtitleError("could not read the subtitles to translate "
+                            "(%s): %s: %s"
+                            % (in_srt, type(e).__name__, e))
     if not cues:
         return None
     # newlines inside a cue are joined so one cue is always one line,
@@ -893,7 +1080,10 @@ def translate_srt(in_srt, out_srt, target, provider, key, endpoint="",
                       "Refusing to write a file that would be tagged %s "
                       "and contain the untranslated original."
                       % (target or "?"))
-        return None
+        raise SubtitleError(
+            "translation to %s failed completely: none of %d cue(s) came "
+            "back translated (provider %s)"
+            % (target or "?", len(flat), provider))
     if bad_batches:
         frac = 100.0 * ok_lines / max(1, len(flat))
         if log:
@@ -904,12 +1094,15 @@ def translate_srt(in_srt, out_srt, target, provider, key, endpoint="",
                 log.error("    less than half translated; refusing to write "
                           "it rather than pass it off as %s"
                           % (target or "?"))
-            return None
+            raise SubtitleError(
+                "translation to %s mostly failed: only %.0f%% of the cues "
+                "translated (provider %s)" % (target or "?", frac, provider))
 
     new = [(c[0], c[1], [done[n]]) for n, c in enumerate(cues)]
     written = write_srt(new, out_srt)
     if not written:
-        return None
+        raise SubtitleError("the translated subtitles could not be "
+                            "written to %s" % out_srt)
 
     # VERIFY THE ARTIFACT. Counting successful batches proves the calls
     # returned something; it does not prove that something is in the
@@ -928,7 +1121,9 @@ def translate_srt(in_srt, out_srt, target, provider, key, endpoint="",
             Path(written).unlink()
         except OSError:
             pass
-        return None
+        raise SubtitleError(
+            "the translation to English came back as '%s' script; it was "
+            "discarded" % got_lang)
     if want == "ja" and got_lang == "latin":
         if log:
             log.error("    the Japanese translation came back in Latin "
@@ -937,5 +1132,6 @@ def translate_srt(in_srt, out_srt, target, provider, key, endpoint="",
             Path(written).unlink()
         except OSError:
             pass
-        return None
+        raise SubtitleError("the translation to Japanese came back in "
+                            "Latin script; it was discarded")
     return written

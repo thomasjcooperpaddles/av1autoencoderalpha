@@ -108,9 +108,20 @@ the log says so.
 
 What happens next follows from the cropped picture height:
 
-    under 1080 lines    upscaled, and eligible for the AI upscaler
-    exactly 1080        left alone, with a contrast adaptive sharpen
-    over 1080           downscaled
+    under 1080 lines    upscaled to 1080, eligible for the AI upscaler
+    exactly 1080        left alone
+    over 1080           passed through at its own size (a 4K film stays
+                        4K, a 1440p source stays 1440p); only a picture
+                        taller than 2160 lines comes down to 2160
+
+That is the default, target_res = 2160 in the config. With
+target_res = 1080 every picture over 1080 lines is brought down to 1080
+instead. Nothing is ever scaled up past 1080 lines.
+
+Animation is sharpened on its way out (cas_strength, below) on every
+path except one that brings the picture down. Live action is never
+sharpened. What counts as animation is decided per file - see
+content_type.
 
 A 1080p file with bars has less than 1080 lines of real picture, so it
 gets upscaled like any other short source. A 2.39:1 1080p file is only
@@ -121,7 +132,12 @@ real gain 10-bit brings. It cannot add colour a source never captured,
 but it can smooth the banding an 8-bit source already has and then
 carry that smoothed gradient through encoding instead of re-quantising
 it straight back into bands. SDR sources stay BT.709 rather than being
-expanded into HDR, which players would only tone-map back down again.
+expanded into HDR, which players would only tone-map back down again;
+there is no option to convert them. HDR sources keep their own HDR:
+HDR10, and Dolby Vision profiles 7 and 8 (through their HDR10 base
+layer), are encoded as HDR10 with the source's mastering data, and HLG
+becomes HDR10 where libplacebo is available. Dolby Vision profile 5
+has no HDR10 layer and is set aside, as before.
 Standard definition sources get a modest saturation lift on top.
 
 
@@ -142,12 +158,17 @@ Audio with no language tag at all, common on older rips, is treated as
 the primary track and transcribed with automatic language detection
 rather than being skipped.
 
-Audio comes out in a fixed order, every track re-encoded to Opus:
+Audio comes out in a fixed order:
 
-    1  English stereo downmix, dialogue boosted   (the default track)
-    2  Japanese stereo downmix, if Japanese exists
-    3  English original surround
-    4  Japanese original surround
+    a1  English stereo downmix, dialogue boosted, Opus 256 kbps
+        (the default track)
+    a2  English original, the master copied untouched
+    a3  Japanese original, copied untouched, never boosted
+
+With no English track, the foreign track leads, unboosted. A track that
+needs silence added at the end, or has a codec players struggle with,
+is stored as FLAC instead of copied - still lossless. audio_mode opus
+re-encodes the originals to Opus instead (smaller, lossy).
 
 Everything else is dropped: other dubs, commentary tracks, and
 audio-description tracks, which are detected from their container flags
@@ -224,10 +245,6 @@ failing every file in a long queue one at a time.
 
 If the GPU cannot encode AV1, the CPU encoder is tested and used
 instead, and the run carries on. The log says which one was picked.
-
-If SDR to HDR is ticked, libplacebo on Vulkan gets tested too. If it
-will not start, that option switches itself off for the run and the
-log says why. The rest of the batch carries on normally.
 
 This costs about three seconds and it is the fastest way to find out
 that a driver or an ffmpeg build is the problem.
@@ -326,10 +343,17 @@ Paths are typed plainly, with single backslashes and no quotes.
                  quality and larger files; each step is about 12
                  percent bitrate. Default 0.
 
-                 NVENC's preset, tune, lookahead and adaptive
-                 quantisation are already at maximum, so bitrate is the
-                 only lever left on the GPU encoder. For better quality
-                 per byte rather than more bytes, set encoder = svtav1.
+                 NVENC's preset (p7), tune (uhq), full-resolution
+                 first pass and temporal filter are already at their
+                 best; adaptive quantisation is decided by uhq itself.
+                 So bitrate is the only lever left on the GPU encoder.
+
+  anim_cq_offset The same, for animation only, on top of cq_offset.
+                 Default 0.
+
+  nvenc_tf_level NVENC's temporal filter: 4 on (default), 0 off. About
+                 3 percent smaller files on average for about 17
+                 percent more encode time at 4K.
 
   deband_mode    When deband runs: auto, always, or off. Default auto,
                  which applies it only to sources under 10-bit where
@@ -390,29 +414,42 @@ Paths are typed plainly, with single backslashes and no quotes.
                  Add a blank subtitle track first so players open with
                  subtitles off. Default 1.
 
-  audio_mode     What happens to the audio track.
-                   auto  keep the original stream when it is already a
-                         codec every player handles (AC3, E-AC3, AAC,
-                         DTS, TrueHD, FLAC, MP3, Opus, PCM), convert
-                         anything more awkward to Opus. Default, and it
-                         loses nothing on a normal rip.
-                   copy  never re-encode. Truest to the source.
-                   opus  always convert to Opus. Best quality per byte
-                         of any current lossy codec, handles surround.
-                   aac   always convert to AAC.
+  audio_mode     What the ORIGINAL tracks (a2, a3) are. a1, the boosted
+                 stereo, is always Opus 256 kbps.
+                   auto  the master itself, copied untouched, when it
+                         is a codec every player handles (AC3, E-AC3,
+                         AAC, DTS and DTS-HD MA, TrueHD, FLAC, MP3,
+                         Opus, PCM); lossless FLAC for anything more
+                         awkward, or for a track that needs silence
+                         added at the end. The default; nothing lost.
+                   copy  the same, but copies even an awkward codec.
+                   opus  re-encode the originals to Opus: smaller,
+                         lossy.
+                   aac   re-encode the originals to AAC.
 
-  audio_downmix  1 folds surround down to stereo. Off by default, so a
-                 5.1 track stays 5.1. Turning it on forces a re-encode.
+  audio_downmix  Older layout only (audio_fixed_layout = 0); the fixed
+                 layout's a1 is already the stereo downmix. 1 folds
+                 surround down to stereo and forces a re-encode.
 
-  audio_denoise  1 runs a noise reducer over starved audio. Off by
+  audio_denoise  Older layout only. 1 runs a noise reducer over starved
+                 audio. Off by
                  default, and it only engages below about 64 kbps a
                  channel, so normal AC3 5.1 at 448k is never touched.
 
   cas_strength   Contrast Adaptive Sharpen strength, 0 to 1, default
-                 0.30. Only used where no rescale happens. This is the
-                 FidelityFX CAS algorithm, but ffmpeg runs it on the
-                 CPU, so it behaves the same on any graphics card.
-                 0 turns it off.
+                 0.30. ANIMATION ONLY: drawn lines go soft when they
+                 are upscaled, and this brings them back. Used on every
+                 animation path except one that brings the picture down.
+                 Live action is never sharpened. This is the FidelityFX
+                 CAS algorithm, but ffmpeg runs it on the CPU, so it
+                 behaves the same on any graphics card. 0 turns it off.
+
+  content_type   What decides "animation". auto (default) asks TMDB for
+                 the film's or series' genres, then looks at the folder
+                 and file names for anime, animation, animated or
+                 cartoon; anything still unknown is live action.
+                 animation or live forces it for the whole batch. The
+                 log's "content:" line says what was decided and why.
 
   sd_saturation  Saturation lift for sources at or below 720 lines.
                  1.0 is unchanged, default 1.06. A deliberate look
@@ -454,11 +491,13 @@ Paths are typed plainly, with single backslashes and no quotes.
                            the GPU works again.
                    nvenc   force the GPU, stop if it will not start.
                    svtav1  force the CPU encoder.
-                 Files that go through the AI upscaler always encode on
-                 the CPU regardless, because the upscaler is already
-                 using the GPU for the whole run. Files that do not use
-                 the upscaler still go to the GPU. Setting nvenc
-                 explicitly overrides this.
+                 Every file encodes on the GPU whenever the GPU can,
+                 including files that go through the AI upscaler: the
+                 encoder chip is separate from the cores the upscaler
+                 runs on, and the two already work side by side. The
+                 CPU encoder is only for a machine whose GPU cannot
+                 encode AV1 (0.296; before that, upscaled files went to
+                 the CPU under auto).
 
   svtav1_preset  CPU encoder speed, 0 slowest and best through 13
                  fastest and worst. 4 to 8 is the useful range, 6 is a
@@ -489,9 +528,25 @@ Paths are typed plainly, with single backslashes and no quotes.
   no_sr          1 skips Real-ESRGAN and upscales with lanczos
                  instead. Much faster, noticeably softer. Leave at 0.
 
-  sdr_to_hdr     1 expands SDR sources into HDR10 color. Off by
-                 default because it changes the look of every SDR
-                 file in the batch. Try it on one file first.
+  sr_engine      trt (default) runs the upscale model as a TensorRT
+                 engine, 2.6 to 2.8 times faster with the same finished
+                 picture. torch runs it on PyTorch only. Without the
+                 tensorrt_cu12 Python package the run uses torch and
+                 the log says "TensorRT not used". The first run on a
+                 card spends about 20 seconds building the engine.
+
+  size_cap_pct   No finished file may be more than this many percent
+                 bigger than its source, even after an upscale.
+                 Default 50, so at most 1.5 times the source.
+  size_cap_pct_720  The same for 720p sources (1280 wide, whatever the
+                 height). Default 100, so at most twice the source.
+                 When a file would go over, the picture's bitrate is
+                 held to what the cap allows; a file that still lands
+                 over is put on the review list. 0 switches a cap off.
+
+  sr_channels_last  1 (default) lays the PyTorch model out the way
+                 the card's tensor cores want it: 1.4 to 1.7 times
+                 faster, same output.
 
 If you type something the program does not understand, it says so on
 screen, uses the default, and carries on. A typo never stops a batch.
@@ -524,7 +579,6 @@ Analyze only    Reads and plans, encodes nothing, writes the report.
 Retry failed    Clears the failed marks so those files run again.
 Force redo      Re-encodes even files the journal already calls done.
 Skip SR         Same as no_sr above, for this run only.
-SDR to HDR      Same as sdr_to_hdr above, for this run only.
 SR model        Same as sr_model above, for this run only.
 Limit           Run only the first N files in the queue. 0 means all.
                 Useful for a first test: set it to 1.
@@ -595,11 +649,6 @@ the driver provides x.z"
 "preflight av1_nvenc 10-bit FAILED"
     The card or driver will not take 10-bit AV1. The run continues in
     8-bit on its own. Updating the NVIDIA driver usually restores it.
-
-"preflight libplacebo vulkan FAILED"
-    SDR to HDR cannot run. It is switched off for that run and
-    everything else proceeds. The line underneath gives ffmpeg's own
-    reason. Usually the NVIDIA driver or the Vulkan runtime.
 
 An encode failed and the log shows "variant ... failed rc"
     The line underneath now carries ffmpeg's own error text, and the
@@ -723,7 +772,6 @@ With no flags it reads the config file. Flags beat the config file:
     --retry-failed      re-queue the failed files
     --force             re-encode even if the journal says done
     --no-sr             skip Real-ESRGAN, use lanczos
-    --sdr-to-hdr        expand SDR into HDR10
     --sr-model <name>   pick the upscale model
     --upscale-cq N      quality for upscaled files, 16 to 30,
                         default 28, higher means smaller
@@ -731,7 +779,7 @@ With no flags it reads the config file. Flags beat the config file:
     --log-dir <path>    folder for pipeline.log and av1_trace.log
     --encoder <name>    auto, nvenc, or svtav1
     --audio-mode <name> auto, copy, opus, or aac
-    --audio-downmix     fold surround down to stereo
+    --audio-downmix     fold surround down to stereo (older layout only)
     --sr-strength N     how much AI upscale to keep, 0 to 100
     --sr-tmp-dir <path> fast local folder for upscaler frames
     --ffmpeg-dir <path> use a specific ffmpeg build

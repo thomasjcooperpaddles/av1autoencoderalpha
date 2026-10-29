@@ -1,0 +1,1073 @@
+{
+ "generated": "2026-10-13",
+ "rule": "Universe_NN-Title-(Year)-AV1_<height>p.mkv. 'numbering' says where NN comes from, per universe: 'source' = the number on the owner's own source file name (Marvel_27, Marvel_x05, 007_25, StarWars_02, StarTrek_10); 'release' = release order within the universe across the whole source library, from the lists below.",
+ "universes": {
+  "007": [
+   {
+    "n": 1,
+    "tmdb": 646,
+    "released": "1962-10-07",
+    "title": "Dr. No"
+   },
+   {
+    "n": 2,
+    "tmdb": 657,
+    "released": "1963-10-10",
+    "title": "From Russia with Love"
+   },
+   {
+    "n": 3,
+    "tmdb": 658,
+    "released": "1964-09-20",
+    "title": "Goldfinger"
+   },
+   {
+    "n": 4,
+    "tmdb": 660,
+    "released": "1965-12-11",
+    "title": "Thunderball"
+   },
+   {
+    "n": 5,
+    "tmdb": 667,
+    "released": "1967-06-13",
+    "title": "You Only Live Twice"
+   },
+   {
+    "n": 6,
+    "tmdb": 668,
+    "released": "1969-12-18",
+    "title": "On Her Majesty's Secret Service"
+   },
+   {
+    "n": 7,
+    "tmdb": 681,
+    "released": "1971-12-14",
+    "title": "Diamonds Are Forever"
+   },
+   {
+    "n": 8,
+    "tmdb": 253,
+    "released": "1973-06-27",
+    "title": "Live and Let Die"
+   },
+   {
+    "n": 9,
+    "tmdb": 682,
+    "released": "1974-12-04",
+    "title": "The Man with the Golden Gun"
+   },
+   {
+    "n": 10,
+    "tmdb": 691,
+    "released": "1977-07-07",
+    "title": "The Spy Who Loved Me"
+   },
+   {
+    "n": 11,
+    "tmdb": 698,
+    "released": "1979-06-26",
+    "title": "Moonraker"
+   },
+   {
+    "n": 12,
+    "tmdb": 699,
+    "released": "1981-06-24",
+    "title": "For Your Eyes Only"
+   },
+   {
+    "n": 13,
+    "tmdb": 700,
+    "released": "1983-06-05",
+    "title": "Octopussy"
+   },
+   {
+    "n": 14,
+    "tmdb": 36670,
+    "released": "1983-10-07",
+    "title": "Never Say Never Again"
+   },
+   {
+    "n": 15,
+    "tmdb": 707,
+    "released": "1985-05-24",
+    "title": "A View to a Kill"
+   },
+   {
+    "n": 16,
+    "tmdb": 708,
+    "released": "1987-06-29",
+    "title": "The Living Daylights"
+   },
+   {
+    "n": 17,
+    "tmdb": 709,
+    "released": "1989-06-13",
+    "title": "Licence to Kill"
+   },
+   {
+    "n": 18,
+    "tmdb": 710,
+    "released": "1995-11-16",
+    "title": "GoldenEye"
+   },
+   {
+    "n": 19,
+    "tmdb": 714,
+    "released": "1997-12-11",
+    "title": "Tomorrow Never Dies"
+   },
+   {
+    "n": 20,
+    "tmdb": 36643,
+    "released": "1999-11-17",
+    "title": "The World Is Not Enough"
+   },
+   {
+    "n": 21,
+    "tmdb": 36669,
+    "released": "2002-11-17",
+    "title": "Die Another Day"
+   },
+   {
+    "n": 22,
+    "tmdb": 36557,
+    "released": "2006-11-14",
+    "title": "Casino Royale"
+   },
+   {
+    "n": 23,
+    "tmdb": 10764,
+    "released": "2008-10-29",
+    "title": "Quantum of Solace"
+   },
+   {
+    "n": 24,
+    "tmdb": 37724,
+    "released": "2012-10-24",
+    "title": "Skyfall"
+   },
+   {
+    "n": 25,
+    "tmdb": 206647,
+    "released": "2015-10-26",
+    "title": "Spectre"
+   },
+   {
+    "n": 26,
+    "tmdb": 370172,
+    "released": "2021-09-29",
+    "title": "No Time to Die"
+   }
+  ],
+  "DC": [
+   {
+    "n": 1,
+    "tmdb": 155,
+    "released": "2008-07-16",
+    "title": "The Dark Knight"
+   },
+   {
+    "n": 2,
+    "tmdb": 40662,
+    "released": "2010-07-27",
+    "title": "Batman: Under the Red Hood"
+   },
+   {
+    "n": 3,
+    "tmdb": 49026,
+    "released": "2012-07-17",
+    "title": "The Dark Knight Rises"
+   },
+   {
+    "n": 4,
+    "tmdb": 123025,
+    "released": "2012-09-25",
+    "title": "Batman: The Dark Knight Returns, Part 1"
+   },
+   {
+    "n": 5,
+    "tmdb": 142061,
+    "released": "2013-01-03",
+    "title": "Batman: The Dark Knight Returns, Part 2"
+   },
+   {
+    "n": 6,
+    "tmdb": 166076,
+    "released": "2013-04-23",
+    "title": "Superman: Unbound"
+   },
+   {
+    "n": 7,
+    "tmdb": 49521,
+    "released": "2013-06-12",
+    "title": "Man of Steel"
+   },
+   {
+    "n": 8,
+    "tmdb": 217993,
+    "released": "2014-01-21",
+    "title": "Justice League: War"
+   },
+   {
+    "n": 9,
+    "tmdb": 321528,
+    "released": "2015-04-03",
+    "title": "Batman vs. Robin"
+   },
+   {
+    "n": 10,
+    "tmdb": 209112,
+    "released": "2016-03-23",
+    "title": "Batman v Superman: Dawn of Justice"
+   },
+   {
+    "n": 11,
+    "tmdb": 297761,
+    "released": "2016-08-03",
+    "title": "Suicide Squad"
+   },
+   {
+    "n": 12,
+    "tmdb": 297762,
+    "released": "2017-05-30",
+    "title": "Wonder Woman"
+   },
+   {
+    "n": 13,
+    "tmdb": 141052,
+    "released": "2017-11-15",
+    "title": "Justice League"
+   },
+   {
+    "n": 14,
+    "tmdb": 471474,
+    "released": "2018-01-12",
+    "title": "Batman: Gotham by Gaslight"
+   },
+   {
+    "n": 15,
+    "tmdb": 475557,
+    "released": "2019-10-01",
+    "title": "Joker"
+   },
+   {
+    "n": 16,
+    "tmdb": 495764,
+    "released": "2020-02-05",
+    "title": "Birds of Prey (and the Fantabulous Emancipation of One Harley Quinn)"
+   },
+   {
+    "n": 17,
+    "tmdb": 618355,
+    "released": "2020-02-24",
+    "title": "Superman: Red Son"
+   },
+   {
+    "n": 18,
+    "tmdb": 618344,
+    "released": "2020-05-05",
+    "title": "Justice League Dark: Apokolips War"
+   },
+   {
+    "n": 19,
+    "tmdb": 618354,
+    "released": "2020-08-23",
+    "title": "Superman: Man of Tomorrow"
+   },
+   {
+    "n": 20,
+    "tmdb": 464052,
+    "released": "2020-12-16",
+    "title": "Wonder Woman 1984"
+   },
+   {
+    "n": 21,
+    "tmdb": 732450,
+    "released": "2021-01-12",
+    "title": "Batman: Soul of the Dragon"
+   },
+   {
+    "n": 22,
+    "tmdb": 414906,
+    "released": "2022-03-01",
+    "title": "The Batman"
+   },
+   {
+    "n": 23,
+    "tmdb": 887357,
+    "released": "2022-07-26",
+    "title": "Green Lantern: Beware My Power"
+   },
+   {
+    "n": 24,
+    "tmdb": 539681,
+    "released": "2022-07-27",
+    "title": "DC League of Super-Pets"
+   },
+   {
+    "n": 25,
+    "tmdb": 436270,
+    "released": "2022-10-19",
+    "title": "Black Adam"
+   },
+   {
+    "n": 26,
+    "tmdb": 1209288,
+    "released": "2024-04-22",
+    "title": "Justice League: Crisis on Infinite Earths Part Two"
+   },
+   {
+    "n": 27,
+    "tmdb": 1209290,
+    "released": "2024-07-15",
+    "title": "Justice League: Crisis on Infinite Earths Part Three"
+   }
+  ],
+  "Disney": [
+   {
+    "n": 1,
+    "tmdb": 862,
+    "released": "1995-11-22",
+    "title": "Toy Story"
+   },
+   {
+    "n": 2,
+    "tmdb": 863,
+    "released": "1999-10-30",
+    "title": "Toy Story 2"
+   },
+   {
+    "n": 3,
+    "tmdb": 7450,
+    "released": "2000-06-16",
+    "title": "Titan A.E."
+   },
+   {
+    "n": 4,
+    "tmdb": 11688,
+    "released": "2000-12-15",
+    "title": "The Emperor's New Groove"
+   },
+   {
+    "n": 5,
+    "tmdb": 9806,
+    "released": "2004-10-27",
+    "title": "The Incredibles"
+   },
+   {
+    "n": 6,
+    "tmdb": 10681,
+    "released": "2008-06-26",
+    "title": "WALL·E"
+   },
+   {
+    "n": 7,
+    "tmdb": 22794,
+    "released": "2009-09-17",
+    "title": "Cloudy with a Chance of Meatballs"
+   },
+   {
+    "n": 8,
+    "tmdb": 10193,
+    "released": "2010-06-16",
+    "title": "Toy Story 3"
+   },
+   {
+    "n": 9,
+    "tmdb": 62177,
+    "released": "2012-06-21",
+    "title": "Brave"
+   },
+   {
+    "n": 10,
+    "tmdb": 82690,
+    "released": "2012-11-01",
+    "title": "Wreck-It Ralph"
+   },
+   {
+    "n": 11,
+    "tmdb": 109451,
+    "released": "2013-09-26",
+    "title": "Cloudy with a Chance of Meatballs 2"
+   },
+   {
+    "n": 12,
+    "tmdb": 109445,
+    "released": "2013-11-20",
+    "title": "Frozen"
+   },
+   {
+    "n": 13,
+    "tmdb": 82702,
+    "released": "2014-06-05",
+    "title": "How to Train Your Dragon 2"
+   },
+   {
+    "n": 14,
+    "tmdb": 177572,
+    "released": "2014-10-24",
+    "title": "Big Hero 6"
+   },
+   {
+    "n": 15,
+    "tmdb": 150540,
+    "released": "2015-06-17",
+    "title": "Inside Out"
+   },
+   {
+    "n": 16,
+    "tmdb": 269149,
+    "released": "2016-02-11",
+    "title": "Zootopia"
+   },
+   {
+    "n": 17,
+    "tmdb": 328111,
+    "released": "2016-06-18",
+    "title": "The Secret Life of Pets"
+   },
+   {
+    "n": 18,
+    "tmdb": 313297,
+    "released": "2016-08-18",
+    "title": "Kubo and the Two Strings"
+   },
+   {
+    "n": 19,
+    "tmdb": 321612,
+    "released": "2017-03-16",
+    "title": "Beauty and the Beast"
+   },
+   {
+    "n": 20,
+    "tmdb": 354912,
+    "released": "2017-10-27",
+    "title": "Coco"
+   },
+   {
+    "n": 21,
+    "tmdb": 260513,
+    "released": "2018-06-14",
+    "title": "Incredibles 2"
+   },
+   {
+    "n": 22,
+    "tmdb": 420817,
+    "released": "2019-05-22",
+    "title": "Aladdin"
+   },
+   {
+    "n": 23,
+    "tmdb": 301528,
+    "released": "2019-06-19",
+    "title": "Toy Story 4"
+   },
+   {
+    "n": 24,
+    "tmdb": 330457,
+    "released": "2019-11-20",
+    "title": "Frozen II"
+   },
+   {
+    "n": 25,
+    "tmdb": 508439,
+    "released": "2020-02-29",
+    "title": "Onward"
+   },
+   {
+    "n": 26,
+    "tmdb": 337401,
+    "released": "2020-09-04",
+    "title": "Mulan"
+   },
+   {
+    "n": 27,
+    "tmdb": 508442,
+    "released": "2020-12-25",
+    "title": "Soul"
+   },
+   {
+    "n": 28,
+    "tmdb": 337404,
+    "released": "2021-05-26",
+    "title": "Cruella"
+   },
+   {
+    "n": 29,
+    "tmdb": 508947,
+    "released": "2022-03-10",
+    "title": "Turning Red"
+   },
+   {
+    "n": 30,
+    "tmdb": 1084242,
+    "released": "2025-11-26",
+    "title": "Zootopia 2"
+   }
+  ],
+  "HarryPotter": [
+   {
+    "n": 1,
+    "tmdb": 671,
+    "released": "2001-11-16",
+    "title": "Harry Potter and the Philosopher's Stone"
+   },
+   {
+    "n": 2,
+    "tmdb": 672,
+    "released": "2002-11-13",
+    "title": "Harry Potter and the Chamber of Secrets"
+   },
+   {
+    "n": 3,
+    "tmdb": 673,
+    "released": "2004-05-31",
+    "title": "Harry Potter and the Prisoner of Azkaban"
+   },
+   {
+    "n": 4,
+    "tmdb": 674,
+    "released": "2005-11-16",
+    "title": "Harry Potter and the Goblet of Fire"
+   },
+   {
+    "n": 5,
+    "tmdb": 675,
+    "released": "2007-07-08",
+    "title": "Harry Potter and the Order of the Phoenix"
+   },
+   {
+    "n": 6,
+    "tmdb": 767,
+    "released": "2009-07-15",
+    "title": "Harry Potter and the Half-Blood Prince"
+   },
+   {
+    "n": 7,
+    "tmdb": 12444,
+    "released": "2010-11-17",
+    "title": "Harry Potter and the Deathly Hallows: Part 1"
+   },
+   {
+    "n": 8,
+    "tmdb": 12445,
+    "released": "2011-07-12",
+    "title": "Harry Potter and the Deathly Hallows: Part 2"
+   },
+   {
+    "n": 9,
+    "tmdb": 259316,
+    "released": "2016-11-16",
+    "title": "Fantastic Beasts and Where to Find Them"
+   },
+   {
+    "n": 10,
+    "tmdb": 338952,
+    "released": "2018-11-14",
+    "title": "Fantastic Beasts: The Crimes of Grindelwald"
+   }
+  ],
+  "LOTR": [
+   {
+    "n": 1,
+    "tmdb": 120,
+    "released": "2001-12-18",
+    "title": "The Lord of the Rings: The Fellowship of the Ring"
+   },
+   {
+    "n": 2,
+    "tmdb": 121,
+    "released": "2002-12-18",
+    "title": "The Lord of the Rings: The Two Towers"
+   },
+   {
+    "n": 3,
+    "tmdb": 122,
+    "released": "2003-12-17",
+    "title": "The Lord of the Rings: The Return of the King"
+   },
+   {
+    "n": 4,
+    "tmdb": 122917,
+    "released": "2014-12-10",
+    "title": "The Hobbit: The Battle of the Five Armies"
+   }
+  ],
+  "MadMax": [
+   {
+    "n": 1,
+    "tmdb": 76341,
+    "released": "2015-05-13",
+    "title": "Mad Max: Fury Road"
+   },
+   {
+    "n": 2,
+    "tmdb": 786892,
+    "released": "2024-05-22",
+    "title": "Furiosa: A Mad Max Saga"
+   }
+  ],
+  "Marvel": [
+   {
+    "n": 1,
+    "tmdb": 36647,
+    "released": "1998-08-21",
+    "title": "Blade"
+   },
+   {
+    "n": 2,
+    "tmdb": 36657,
+    "released": "2000-07-13",
+    "title": "X-Men"
+   },
+   {
+    "n": 3,
+    "tmdb": 36658,
+    "released": "2003-04-27",
+    "title": "X2"
+   },
+   {
+    "n": 4,
+    "tmdb": 36648,
+    "released": "2004-12-08",
+    "title": "Blade: Trinity"
+   },
+   {
+    "n": 5,
+    "tmdb": 36668,
+    "released": "2006-05-24",
+    "title": "X-Men: The Last Stand"
+   },
+   {
+    "n": 6,
+    "tmdb": 1250,
+    "released": "2007-01-15",
+    "title": "Ghost Rider"
+   },
+   {
+    "n": 7,
+    "tmdb": 1726,
+    "released": "2008-04-30",
+    "title": "Iron Man"
+   },
+   {
+    "n": 8,
+    "tmdb": 2080,
+    "released": "2009-04-28",
+    "title": "X-Men Origins: Wolverine"
+   },
+   {
+    "n": 9,
+    "tmdb": 10138,
+    "released": "2010-04-28",
+    "title": "Iron Man 2"
+   },
+   {
+    "n": 10,
+    "tmdb": 39514,
+    "released": "2010-10-13",
+    "title": "RED"
+   },
+   {
+    "n": 11,
+    "tmdb": 10195,
+    "released": "2011-04-27",
+    "title": "Thor"
+   },
+   {
+    "n": 12,
+    "tmdb": 49538,
+    "released": "2011-06-01",
+    "title": "X-Men: First Class"
+   },
+   {
+    "n": 13,
+    "tmdb": 1771,
+    "released": "2011-07-22",
+    "title": "Captain America: The First Avenger"
+   },
+   {
+    "n": 14,
+    "tmdb": 24428,
+    "released": "2012-04-25",
+    "title": "The Avengers"
+   },
+   {
+    "n": 15,
+    "tmdb": 1930,
+    "released": "2012-06-23",
+    "title": "The Amazing Spider-Man"
+   },
+   {
+    "n": 16,
+    "tmdb": 68721,
+    "released": "2013-04-18",
+    "title": "Iron Man 3"
+   },
+   {
+    "n": 17,
+    "tmdb": 146216,
+    "released": "2013-07-18",
+    "title": "RED 2"
+   },
+   {
+    "n": 18,
+    "tmdb": 76170,
+    "released": "2013-07-24",
+    "title": "The Wolverine"
+   },
+   {
+    "n": 19,
+    "tmdb": 76338,
+    "released": "2013-10-30",
+    "title": "Thor: The Dark World"
+   },
+   {
+    "n": 20,
+    "tmdb": 100402,
+    "released": "2014-03-20",
+    "title": "Captain America: The Winter Soldier"
+   },
+   {
+    "n": 21,
+    "tmdb": 127585,
+    "released": "2014-05-15",
+    "title": "X-Men: Days of Future Past"
+   },
+   {
+    "n": 22,
+    "tmdb": 118340,
+    "released": "2014-07-30",
+    "title": "Guardians of the Galaxy"
+   },
+   {
+    "n": 23,
+    "tmdb": 99861,
+    "released": "2015-04-22",
+    "title": "Avengers: Age of Ultron"
+   },
+   {
+    "n": 24,
+    "tmdb": 102899,
+    "released": "2015-07-14",
+    "title": "Ant-Man"
+   },
+   {
+    "n": 25,
+    "tmdb": 166424,
+    "released": "2015-08-05",
+    "title": "Fantastic Four"
+   },
+   {
+    "n": 26,
+    "tmdb": 293660,
+    "released": "2016-02-09",
+    "title": "Deadpool"
+   },
+   {
+    "n": 27,
+    "tmdb": 271110,
+    "released": "2016-04-27",
+    "title": "Captain America: Civil War"
+   },
+   {
+    "n": 28,
+    "tmdb": 246655,
+    "released": "2016-05-18",
+    "title": "X-Men: Apocalypse"
+   },
+   {
+    "n": 29,
+    "tmdb": 284052,
+    "released": "2016-10-25",
+    "title": "Doctor Strange"
+   },
+   {
+    "n": 30,
+    "tmdb": 263115,
+    "released": "2017-02-28",
+    "title": "Logan"
+   },
+   {
+    "n": 31,
+    "tmdb": 283995,
+    "released": "2017-04-25",
+    "title": "Guardians of the Galaxy Vol. 2"
+   },
+   {
+    "n": 32,
+    "tmdb": 315635,
+    "released": "2017-07-05",
+    "title": "Spider-Man: Homecoming"
+   },
+   {
+    "n": 33,
+    "tmdb": 284053,
+    "released": "2017-10-24",
+    "title": "Thor: Ragnarok"
+   },
+   {
+    "n": 34,
+    "tmdb": 284054,
+    "released": "2018-02-13",
+    "title": "Black Panther"
+   },
+   {
+    "n": 35,
+    "tmdb": 299536,
+    "released": "2018-04-25",
+    "title": "Avengers: Infinity War"
+   },
+   {
+    "n": 36,
+    "tmdb": 383498,
+    "released": "2018-05-15",
+    "title": "Deadpool 2"
+   },
+   {
+    "n": 37,
+    "tmdb": 363088,
+    "released": "2018-07-04",
+    "title": "Ant-Man and the Wasp"
+   },
+   {
+    "n": 38,
+    "tmdb": 324857,
+    "released": "2018-12-06",
+    "title": "Spider-Man: Into the Spider-Verse"
+   },
+   {
+    "n": 39,
+    "tmdb": 299537,
+    "released": "2019-03-06",
+    "title": "Captain Marvel"
+   },
+   {
+    "n": 40,
+    "tmdb": 299534,
+    "released": "2019-04-24",
+    "title": "Avengers: Endgame"
+   },
+   {
+    "n": 41,
+    "tmdb": 429617,
+    "released": "2019-06-28",
+    "title": "Spider-Man: Far From Home"
+   },
+   {
+    "n": 42,
+    "tmdb": 566525,
+    "released": "2021-09-01",
+    "title": "Shang-Chi and the Legend of the Ten Rings"
+   },
+   {
+    "n": 43,
+    "tmdb": 524434,
+    "released": "2021-11-03",
+    "title": "Eternals"
+   },
+   {
+    "n": 44,
+    "tmdb": 634649,
+    "released": "2021-12-15",
+    "title": "Spider-Man: No Way Home"
+   },
+   {
+    "n": 45,
+    "tmdb": 569094,
+    "released": "2023-05-31",
+    "title": "Spider-Man: Across the Spider-Verse"
+   },
+   {
+    "n": 46,
+    "tmdb": 533535,
+    "released": "2024-07-24",
+    "title": "Deadpool & Wolverine"
+   },
+   {
+    "n": 47,
+    "tmdb": 539972,
+    "released": "2024-12-11",
+    "title": "Kraven the Hunter"
+   },
+   {
+    "n": 48,
+    "tmdb": 822119,
+    "released": "2025-02-12",
+    "title": "Captain America: Brave New World"
+   },
+   {
+    "n": 49,
+    "tmdb": 986056,
+    "released": "2025-04-30",
+    "title": "Thunderbolts*"
+   },
+   {
+    "n": 50,
+    "tmdb": 617126,
+    "released": "2025-07-23",
+    "title": "The Fantastic 4: First Steps"
+   }
+  ],
+  "StarTrek": [
+   {
+    "n": 1,
+    "tmdb": 152,
+    "released": "1979-12-07",
+    "title": "Star Trek: The Motion Picture"
+   },
+   {
+    "n": 2,
+    "tmdb": 154,
+    "released": "1982-06-04",
+    "title": "Star Trek II: The Wrath of Khan"
+   },
+   {
+    "n": 3,
+    "tmdb": 157,
+    "released": "1984-06-01",
+    "title": "Star Trek III: The Search for Spock"
+   },
+   {
+    "n": 4,
+    "tmdb": 168,
+    "released": "1986-11-26",
+    "title": "Star Trek IV: The Voyage Home"
+   },
+   {
+    "n": 5,
+    "tmdb": 172,
+    "released": "1989-06-09",
+    "title": "Star Trek V: The Final Frontier"
+   },
+   {
+    "n": 6,
+    "tmdb": 174,
+    "released": "1991-12-06",
+    "title": "Star Trek VI: The Undiscovered Country"
+   },
+   {
+    "n": 7,
+    "tmdb": 193,
+    "released": "1994-11-18",
+    "title": "Star Trek: Generations"
+   },
+   {
+    "n": 8,
+    "tmdb": 199,
+    "released": "1996-11-22",
+    "title": "Star Trek: First Contact"
+   },
+   {
+    "n": 9,
+    "tmdb": 200,
+    "released": "1998-12-11",
+    "title": "Star Trek: Insurrection"
+   },
+   {
+    "n": 10,
+    "tmdb": 201,
+    "released": "2002-12-13",
+    "title": "Star Trek: Nemesis"
+   },
+   {
+    "n": 11,
+    "tmdb": 13475,
+    "released": "2009-05-06",
+    "title": "Star Trek"
+   },
+   {
+    "n": 12,
+    "tmdb": 54138,
+    "released": "2013-05-05",
+    "title": "Star Trek Into Darkness"
+   },
+   {
+    "n": 13,
+    "tmdb": 188927,
+    "released": "2016-07-07",
+    "title": "Star Trek Beyond"
+   }
+  ],
+  "StarWars": [
+   {
+    "n": 1,
+    "tmdb": 11,
+    "released": "1977-05-25",
+    "title": "Star Wars"
+   },
+   {
+    "n": 2,
+    "tmdb": 1891,
+    "released": "1980-05-20",
+    "title": "The Empire Strikes Back"
+   },
+   {
+    "n": 3,
+    "tmdb": 1892,
+    "released": "1983-05-25",
+    "title": "Return of the Jedi"
+   },
+   {
+    "n": 4,
+    "tmdb": 1893,
+    "released": "1999-05-19",
+    "title": "Star Wars: Episode I - The Phantom Menace"
+   },
+   {
+    "n": 5,
+    "tmdb": 1894,
+    "released": "2002-05-15",
+    "title": "Star Wars: Episode II - Attack of the Clones"
+   },
+   {
+    "n": 6,
+    "tmdb": 1895,
+    "released": "2005-05-17",
+    "title": "Star Wars: Episode III - Revenge of the Sith"
+   },
+   {
+    "n": 7,
+    "tmdb": 140607,
+    "released": "2015-12-15",
+    "title": "Star Wars: The Force Awakens"
+   },
+   {
+    "n": 8,
+    "tmdb": 330459,
+    "released": "2016-12-14",
+    "title": "Rogue One: A Star Wars Story"
+   },
+   {
+    "n": 9,
+    "tmdb": 181808,
+    "released": "2017-12-13",
+    "title": "Star Wars: The Last Jedi"
+   },
+   {
+    "n": 10,
+    "tmdb": 348350,
+    "released": "2018-05-15",
+    "title": "Solo: A Star Wars Story"
+   },
+   {
+    "n": 11,
+    "tmdb": 181812,
+    "released": "2019-12-18",
+    "title": "Star Wars: The Rise of Skywalker"
+   }
+  ]
+ },
+ "numbering": {
+  "Marvel": "source",
+  "007": "source",
+  "StarTrek": "source",
+  "StarWars": "source",
+  "DC": "release",
+  "Disney": "release",
+  "HarryPotter": "release",
+  "LOTR": "release",
+  "MadMax": "release"
+ }
+}
