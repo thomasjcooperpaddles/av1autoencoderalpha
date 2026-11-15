@@ -21,7 +21,7 @@
 # =====================================================================
 set -u
 
-VERSION="0.298"
+VERSION="0.309"
 PIPELINE_FILES="av1_pipeline_v0_1.py av1_pipeline_gui_v0_1.py av1_metadata.py av1_subs.py av1_warp.py av1_upscale_cuda.py"
 UNIX_FILES="av1_platform_unix.py av1_accel_macos.py"
 # Copied only when not already installed: the universe table numbers

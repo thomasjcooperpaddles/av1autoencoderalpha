@@ -17,6 +17,658 @@ disagree.
 > month-long run re-checked against its three sources, one at a time.
 > Sources, tests and results per bug: `FIX_VERIFY_2026-10-21.md`.
 
+## 0.309 — 2026-11-14 — one GPU job at a time; the name first; HDR keeps its own size; ten-minute visual check; bug check
+
+Tom (2026-11-14), answering the five questions of 0.308: "1. run in cue on GPU. 2. only measure the first 10 minutes
+of a film and try to match those frames against anything to verify. After the first 10 minutes, determine
+unverifyable and go with best-guess from file name and other data. file name and folder tree names of the film takes
+absolute top priority when determining what film it is; as everything in my libaray is majority properly named.
+3. Keep them at their own size. 4. recue and delete the incorrect encodes. 5. keep HDR/4k." And: "ensure the files
+are named correctly; fix the incorrect 1080p tags. reset, remove bad encodes, and re-cue the files from 11-13 ...
+When you are done all those changes, please run another bug-check of the entire code-base."
+
+- **One GPU job at a time (`GPU_LOCK`, `one_gpu_job`, `whisper_in_gpu_queue`).** The encode, the sample encodes, the
+  AI upscale, whisper and the visual check's decode each hold one queue while they run. The background pass (one
+  thread, so one CPU job) still prepares the next film beside the encode: probe, crop analysis, the audio mix for
+  transcription, the Japanese translation. Its whisper step waits for the card, and the log says so.
+  - Until now whisper overlapped the encode on purpose; that was measured as near free at the time (10.9 s together
+    against 10.6 s for the encode alone). It is serial now because Tom asked for it.
+  - The AI upscale's own worker threads call nothing that takes the queue, so they cannot stall on it; a 24 s clip
+    was run through the whole upscale path to confirm (below).
+- **The file name comes first (`av1_metadata.NAME_FIRST`).** An id stored inside a file (a TMDB or IMDB tag) used to
+  be looked up before the name was read. Now the name, with its folders, is searched first, and the stored id is the
+  fallback for a name that finds nothing. When the two disagree the log says which was used. An id pinned to a file
+  name in `av1_name_overrides.json` is part of the name's evidence and still comes before both (`"pinned"`).
+  The runtime rule still decides every match.
+- **The visual check reads the first ten minutes (`VERIFY_FIRST_SEC` 600, one frame a second).** It never decided a
+  name; now it also stops costing a pass over the film. Nothing close in the window logs "unverifiable from the
+  first 10 minutes; the name found from the file name stands". Measured on three finished films: 22, 26 and 43 s
+  (the last a 13 GB 4K film that could not finish in 15 minutes before 0.308). All three read unverifiable, including
+  one the whole-film pass had confirmed at 1 h 41 min in: fewer films will be confirmed this way, as expected.
+- **An HDR picture under the standard height keeps its own size (`HDR_KEEP_OWN_SIZE`, config `hdr_keep_own_size`).**
+  No lanczos stretch; the note is `hdr_kept_at_own_size_WxH`. An HDR source that is already AV1 has its picture
+  copied in that case, since there is nothing to re-encode it for.
+- **Files on Z:.** Record: `moves_2026-11-14_requeue_1113.txt`; journal before:
+  `journal_backup_2026-11-14_before_1113_requeue.json`.
+  - **The rename pass finished: all 9 passed-through AV1 films renamed**, each with its real height. Two came out
+    without a universe number (their source names carry none) and were numbered by hand from the gaps in the
+    library: The Last Jedi `StarWars_09`, Deadpool 2 `Marvel_36`.
+  - **Height labels audited: none wrong.** Every finished file's `AV1_NNNNp` was compared with its stored height. The
+    only two wrong ones were the Dune and No Time to Die copies already set aside.
+  - **The four muddy 11-13 encodes re-queued** (Apocalypse Now, Black Hawk Down, Gladiator, Blade Runner); their
+    outputs are in the holding folder's `bad_encodes_2026-11-13`. The other two films of 11-13 (A Lobster Tale, The
+    New Guy) were ordinary 1080p encodes and were left.
+  - **Held pairs, HDR / 4K kept:** the SDR Spider-Man: No Way Home and the 1080-line Terminator Salvation removed.
+  - **Two more twice-finished films**, visible only once every film carried its TMDB id: The Hunt for Red October
+    (8.41 GB removed, 13.43 GB kept) and X-Men: Apocalypse (6.76 GB removed, 7.31 GB kept, renamed to `Marvel_28`).
+    Both sides were 4K HDR, so the lower-sized file went.
+  - Outputs were moved to `Z:\2_Storage\_DELETE_duplicates_2026-11-14`, not deleted: a delete on the share is
+    permanent, so emptying it stays with Tom. Nine more orphan sidecars went with them.
+  - Z: now holds 284 videos: 275 finished AV1 films, all in the standard name form, and 9 unconverted originals
+    still in the queue.
+- **`films_processed.csv` written**: 276 rows. The rename pass now records what it found in the journal, and the 34
+  films it had named earlier were back-filled from their `.info` files, so every row carries a TMDB id.
+  - Three pairs of different films share an id in the journal's notes (X-Men: Apocalypse had Civil War's, Far From
+    Home and Endgame share one, Logan has Thor: Ragnarok's). The names are right; the stored ids are from the
+    September runs. Not changed.
+- **Bug check of the code base.**
+  - `static_check.py` over all seven modules: 0 findings.
+  - Every code change since 0.305 re-read as a diff (pipeline, metadata, GUI).
+  - The warnings and errors of the 11-05 to 11-14 runs tallied by kind: all accounted for (timestamps and names,
+    fixed; audio-end notes inherited from the sources; duplicates set aside as designed).
+  - **Found and fixed, all in code added today:**
+    - `retire_stale_copy` would have taken the finished film's own `.info` and `.srt` with the old copy when an
+      unidentified film kept its source's name stem.
+    - An HDR AV1 source under 1080 lines would have been re-encoded at the same size for nothing (see above).
+    - `whisper_in_gpu_queue` looked for its logger only as a keyword; it is passed by position.
+    - The rename pass did not record identifications in the journal.
+  - **Not covered:** the older parts of the 23,000 lines were not re-read line by line; they were covered by the
+    static check, the self-test and the run logs.
+- **Checked.** Selftest 452/452 (13 new). Name validation `t_e8.py`: 181 exact, 0 different (the 182nd source is no
+  longer in the folder, as before). End to end on S:, three clips through the whole pipeline: an 802-line HDR clip
+  came out AV1 at 1920x802, still HDR; a 720p clip went through whisper, the AI upscale (576 frames in, 576 out)
+  and the visual check with the queue in place; a third clip failed on my own cut (a mid-scene MP4 copy carries
+  lead-in frames), not on the pipeline.
+- Installers rebuilt at 0.309; `verify_installers.py` 27/27. Backup of 0.308: `_backup_v0.308_2026-11-14`.
+
+## 0.308 — 2026-11-14 — duplicates cleared and prevented; a log of finished films; the visual check on the GPU
+
+Tom (2026-11-14): "have a check over the code again ... to make sure everything is running as efficiently as
+possible ... when you pass through AV1 files, you still need to repair the metadata, naming, and captions ... We also
+have multiple copies of the same film? Please keep a log of all films processed and make sure not to duplicate them.
+Search for and list any duplicates now; remove the lower sized variant."
+
+- **Duplicates on Z:, found and set aside (not deleted).** 320 video files were probed. Record:
+  `moves_2026-11-14_duplicates.txt`; journal before: `journal_backup_2026-11-14_before_dedupe.json`. Everything went
+  to `Z:\2_Storage\_DELETE_duplicates_2026-11-14` for Tom to empty, since a delete on the share is permanent.
+  - **26 unconverted original copies beside the finished AV1 of the same film.** They are what the 10-29 bulk copy
+    left; each became a second copy the day its AV1 finished. In 25 pairs the original was the smaller file. In one,
+    Avengers: Endgame, the original (7.43 GB) was the larger and the AV1 (4.71 GB) the smaller; the original was
+    still the one removed, because keeping it would have discarded the conversion. Every original was first checked
+    to exist on P: at the identical size.
+  - **2 films finished twice, lower-sized file removed:** Dune (5.09 GB third-party AV1 copy removed, 5.32 GB kept)
+    and No Time to Die (8.60 GB removed, 9.63 GB kept). Their sources are marked `duplicate_discarded`.
+  - **2 films finished twice, HELD for Tom** because the smaller file is the better picture: Spider-Man: No Way Home
+    (4.11 GB HDR against 6.05 GB SDR) and Terminator Salvation (7.54 GB 4K HDR theatrical cut against 9.78 GB
+    1080-line AI upscale of the 117-minute cut).
+  - **121 orphan sidecars** (`.info`/`.srt` of original copies no longer on Z:) moved to the holding folder's
+    `orphan_sidecars`.
+  - **Deadpool (2016) re-queued.** Its finished AV1 had kept its source's name, and the 10-29 copy of the source
+    overwrote it; the file on Z: under that name is the HEVC original.
+  - Avengers: Endgame's journal entry pointed at an old name (`Marvel_40-...`); corrected to `Marvel_22-...`.
+  - The journal and Z: now agree: 284 finished entries, 1 without its file (Cloudy with a Chance of Meatballs, the
+    known 10-22 audio failure).
+- **Why the duplicate check had not caught them.** The two third-party AV1 copies could not be identified when they
+  ran (the year-stamp names, fixed in 0.304), so they had no TMDB id to compare. Spider-Man and Terminator Salvation
+  were both finished in September and October, before the check existed (0.301).
+- **Prevention 1: the stale copy (`retire_stale_copy`, `RETIRE_STALE_COPY`).** When a film finishes, a file in the
+  destination with the SOURCE's own name and exact size is moved, with its sidecars, to
+  `_DELETE_replaced_originals` beside the destination folder. Never the finished file itself, never a file of another
+  size, never deleted. Eight unconverted originals are still on Z: (Point Break, 28 Weeks Later, Despicable Me,
+  Wheelman, Beetlejuice, Toy Story 1-3, plus Deadpool); each will be set aside as its AV1 arrives.
+- **Prevention 2: the log (`films_processed.csv` in the destination).** One row per finished film: date, title, year,
+  TMDB id, height, how it was made (encoded, AI upscaled, lanczos upscaled, brought down, picture copied), output file
+  and size, source file and size. It is rewritten whole from the journal after every film and at the end of every
+  run and rename pass, so it cannot drift from the journal.
+- **AV1 pass-through films not renamed.** Nine third-party AV1 films still carried their source names: their sound
+  and subtitles were done on 11-06 (2 audio tracks, 3 to 5 subtitle tracks each), but the 11-07 rename pass stopped
+  after three files. The pass was run again for the nine on 0.308.
+- **Rename-pass naming bug fixed.** `metadata_pass` gave `tag_and_rename` no height, so the name fell back to 1080:
+  the 11-07 pass named a 1606-line Dune `AV1_1080p` and a 1596-line No Time to Die the same. The plan now carries
+  the finished file's own height.
+- **Efficiency: the visual check decodes on the GPU (`av1_metadata.VERIFY_HWACCEL`).**
+  - **Measured cost.** Of the 83 h the 95 films of 11-05 to 11-13 took, 65.6 h was encoding, 5.2 h was before it, and
+    12.5 h was after it, of which the visual check (frames compared with TMDB stills) was 9.7 h. It decoded every
+    frame of the finished file on the CPU to keep one in fifty. On 4K films it ran into its 900 s limit and fell back
+    to 24 frames: 12 of the 53 "unverified" verdicts were that.
+  - **Fix.** The card decodes, the fps filter drops unwanted frames while they are still on the card, and only the
+    sampled frames are downloaded at full size. Measured on a 77-minute 1080p film: 63 s against 170 s, all 2,316
+    hashes identical. A 4K film projects to about 6 minutes instead of failing at 15. A GPU pass that runs out of
+    time is not repeated on the CPU; a file the card cannot decode still falls back to the CPU.
+  - Shrinking the frames on the card first was tried: no faster, and it moved the hashes by 1.4 bits on average, so
+    it is not used.
+- **Found, not changed (awaiting Tom).**
+  - **Why the 11-13 upconverts look muddy.** Apocalypse Now, Black Hawk Down, Gladiator and Blade Runner are HDR
+    sources about 800 lines tall. The AI upscaler is SDR-only, so they were stretched to 1080 lines with lanczos, which
+    adds pixels but no detail, and then held to the source's size by the no-growth rule (0.301), which applies to
+    anything not AI upscaled. Their samples asked for 143 to 213 pct of what the cap allowed (Blade Runner: 19.2 Mbps
+    wanted, 9.0 allowed) for a picture with 1.8 times the pixels of the source. The September and October upconverts
+    were AI upscaled at CQ 20-21 with no cap and came out 1.1 to 2.3 times their source.
+  - The visual check itself: 42 confirmed, 53 unverified. With the timeouts gone, 41 still have a closest match of 5
+    to 18 bits, against 0 to 5 for the confirmed ones. Making it decisive needs a measured wrong-film baseline.
+  - Whisper transcription runs on the GPU in the background pass while the encode runs.
+- **Checked.** Selftest 439/439 (8 new): the log's rows, order, fields and "how"; the stale copy moved with its
+  sidecar, a different-size file left, the finished file never taken for its own stale copy; the CSV written; the
+  rename pass carrying the height.
+- Backup of 0.307: `_backup_v0.307_2026-11-14`.
+
+## Housekeeping — 2026-11-14 — the five timestamp-faulted films re-queued (no code change)
+
+Tom, asked whether to put them back now the fault is fixed (0.306): "move them back into the cue."
+
+- Fanboys, Beetlejuice and Toy Story 1, 2 and 3: each source and its `.info` moved from `Movies\faulted` back to
+  `Movies` (sizes checked), and their journal entries set from `faulted` to `requeued`.
+- Their faulty outputs and fault reports went to the Recycle Bin: four `.part.mkv` files, the finished Fanboys file
+  with its `.info` and `.nfo`, four `.diag.log` and one `.fault.txt`.
+- The Simpsons: Yellow Mirror stays in `faulted`; its source file is damaged and needs re-acquiring.
+- Record: `moves_2026-11-14_faulted_requeue.txt`. Journal before the change:
+  `journal_backup_2026-11-14_before_faulted_requeue.json`.
+
+## 0.307 — 2026-11-14 — "Cap at target" checkbox: the target as a hard ceiling
+
+Tom (2026-11-14): "please include a checkbox in the gui to cap the output resolution to the desired setting."
+
+- **What it had to mean.** The Target dropdown already caps: 1080p, 720p and 480p bring every taller source down to
+  that height, and 4K brings anything over 2160 lines down. The one exception is a source that is already AV1, whose
+  picture is copied untouched at its own size (0.302) however tall, so a 4K AV1 film stays 4K under a 1080p target.
+  Asked which behaviour the box should have, Tom chose "hard ceiling, AV1 too" over "cap only, no upconverting" and
+  "unticked = pass-through".
+- **The switch (`CAP_TO_TARGET`, off by default; config `cap_to_target`, command line `--cap-res`).** With it on,
+  `av1_copy_video` refuses to copy an AV1 picture whose stored height is over the target, so the film goes through
+  the normal plan and is encoded down to the target like any other source. The log says so ("already AV1, but at
+  2160 lines it is taller than the 1080-line target and the cap is on: encoded down to it").
+  - Unchanged with it on: smaller films are upconverted as before; an AV1 source at or under the target is still
+    copied; an unreadable height still copies.
+  - Off is the 0.306 behaviour exactly.
+  - It applies to films not yet done. A film the journal already counts as done is not redone.
+- **The GUI.** A "Cap at target" checkbox sits beside the Target dropdown, with a tooltip. Like Target and Skip SR it
+  starts from the config every time the window opens and is not saved to `gui_settings.json`; a change applies to
+  that run only.
+- **Checked.** Selftest 431/431 (6 new): off by default; at 1080, 4K and 1608-line AV1 re-encoded, 1080-line copied,
+  800-line upconverted, unreadable copied; at 4K only over 2160; at 720; and a 4K AV1 film at a 1080 target is
+  planned as a 1080-line encode. The GUI passes `--cap-res` only when ticked; the window was opened to confirm the box
+  is there, starts unticked and the row fits (856 of 900 px). No encode was run.
+- Installers rebuilt at 0.307; `verify_installers.py` 27/27. Backup of 0.306: `_backup_v0.306_2026-11-14`.
+
+## 0.306 — 2026-11-14 — bug check: the duplicate-timestamp fault fixed; three size-watch defects fixed
+
+Tom (2026-11-13): "please bugcheck the code with fable." The check covered the 0.305 changes line by line against
+`_backup_v0.304_2026-11-08`, and the logs of the two 0.305 runs (11-12 and 11-13).
+
+- **The "timestamps" fault was the pipeline's, not the sources' (open since Fanboys, 11-05).**
+  - **What was found.** Six films were in `faulted` for frames sharing a timestamp. Five showed the same figure:
+    exactly 7 frames in every 24 (Fanboys 37,628 of 129,010; Beetlejuice 38,645 of 132,498; Toy Story 34,009 of
+    116,605; Toy Story 2 38,766 of 132,912; Toy Story 3 43,240 of 148,252).
+  - **Cause.** ffmpeg gives the encoder a clock of one tick per frame and rounds every frame's timestamp to it, even
+    with `-fps_mode passthrough`. These sources' timestamps sit half a frame off that grid (21, 63, 104, 146 ms...),
+    so with millisecond rounding each one falls just above or just below the half-way point and rounds up or down by
+    turns; pairs of frames land on one tick. Reproduced in 6 s outside the pipeline, with software and GPU decoding
+    alike, and with every encoder setting tried (no B-frames, hq, uhq, temporal filter off): the encoder is not
+    involved.
+  - **Fix (`KEEP_SOURCE_TIMESTAMPS`, config `keep_source_timestamps`).** `build_cmd` adds `-enc_time_base filter`
+    after `-fps_mode passthrough`, so the encoder runs on the filter chain's clock and each frame keeps the source's
+    own timestamp. Only the normal encode path uses passthrough; the upscale path builds its picture from numbered
+    frames at a fixed rate and is unchanged.
+  - **Measured (15-20 s clips, production picture settings).**
+
+    | Source | Shared timestamps before | After | Picture bytes |
+    |---|---|---|---|
+    | Toy Story 2 (faulted) | 140 of 480 | 0 | identical |
+    | Beetlejuice (faulted) | 105 of 360 | 0 | identical |
+    | Fanboys (faulted) | 105 of 360 | 0 | identical |
+    | Dr. No (ordinary MP4) | 0 | 0 | identical, timestamps identical |
+    | A Minecraft Movie (ordinary MKV) | 0 | 0 | identical, timestamps identical |
+
+  - **End to end.** A 90 s clip of the Toy Story 2 source went through the whole 0.306 pipeline on S: (samples,
+    capped encode, mkvmerge assembly, every finished-file check): done, no fault, and the finished file's 2,160 frame
+    timestamps are the source's exactly (same checksum).
+  - **The Simpsons: Yellow Mirror is a different case.** Its 1,536 of 37,828 is 4 pct, not 7 in 24; its first 60 s
+    encode cleanly either way, and ffmpeg reports damage inside the source file ("Element ... exceeds containing
+    master element", "Invalid track number 0"). That one does need re-acquiring.
+  - The five sources and their faulty outputs are still in `faulted`; nothing was moved.
+- **Size watch: a sound track with no stated bitrate was over-counted (0.305 defect).**
+  - On 11-13 the watch read three films' pictures 21 to 60 pct too small (The New Guy, A Lobster Tale, Honey We
+    Shrunk Ourselves), so it could not have caught an overrun on them. Their copied AAC tracks state no bitrate, and
+    `audio_args_bytes` assumes 192 kbps a channel: 1,152 kbps for a 5.1 track that really runs 257.
+  - No harm came of it (the finished-file check still applies, and all three fitted). On the other 19 capped encodes
+    of those runs with projections logged, the projection was within about 6 pct of the final size.
+  - **Fix.** `measure_audio_bps` reads such a track's packets at six 20 s points (nothing is decoded; 4 to 10 s per
+    film) and `info_with_measured_audio` hands the watch a copy of the file's details with that rate filled in. The
+    audio plan still sees "no bitrate stated", so nothing else changes. Measured against every packet of four films:
+    within 1.7 pct each.
+- **Size watch: the stop code could be mistaken (0.305 defect).** `RC_SIZE_WATCH` was 123, which ffmpeg itself exits
+  with after repeated interrupt signals; the caller would have treated that as a size stop and, with no watch running,
+  crashed on that film. It is now -1001, which no process returns.
+- **Size watch: off when mkvmerge assembly is off (0.305 defect).** In that mode ffmpeg writes fonts and subtitles
+  into the same file, up front, and they would have been read as picture. The default configuration was not affected.
+- **Checked and found sound in 0.305:** the tolerance at both size checks and in the review line, the prediction
+  threshold, the retry ladder (each step only moves to a tighter one; the strict ceiling is never watched), and the
+  config keys. Neither run had needed the tolerance or an early stop: every capped picture landed at 82 to 99 pct of
+  its source.
+- **Checked.** Selftest 425/425 (11 new): the encoder-clock flag present, absent on a copied picture and with the
+  switch off; exit 123 from the process itself is a failure, not a size stop; the audio measurement (rate, six
+  sample points, short clips read whole, only unstated tracks measured, the original details untouched, a picture
+  track refused, unreadable gives 0).
+- Installers rebuilt at 0.306; `verify_installers.py` 27/27.
+- Backup of 0.305: `_backup_v0.305_2026-11-14` (its pipeline file is byte-for-byte the 0.305 installer's payload size,
+  704,404 bytes).
+
+## 0.305 — 2026-11-08 — a 10 pct tolerance on every size cap; oversized encodes stopped early
+
+Tom (2026-11-08), choosing option 1A from the encoder research that morning: "1A but also allow a ~10% buffer on
+size caps."
+
+- **Why.** Akira (4K) was encoded twice on 11-08. Its samples needed 162 pct of the picture budget, so it went
+  straight to the average-bitrate encode, aimed at 3,031 kbps (96 pct of the 3,158 kbps budget). NVENC averaged about
+  3,316 kbps over the whole film, 9.4 pct over its target, and the picture landed at 102 pct of the source. The
+  strict-ceiling encode that followed took another 3 h 22 min. The 0.296 aim assumed NVENC runs ~4 pct over; on a
+  hard 4K film it ran more than twice that.
+- **The tolerance (`SIZE_CAP_TOLERANCE_PCT` 10, config `size_cap_tolerance_pct`, 0 to 50).**
+  - Every encode still **aims at the cap**: the budgets, the average-bitrate target and the strict ceiling are
+    unchanged. A picture landing up to 10 pct past its cap is now **kept** instead of being encoded again.
+  - It applies to every cap: not AI upscaled (+0 pct, so a picture may reach 110 pct of its source), AI (+50) and AI
+    720p (+100), through `size_cap_limit()`. The retry check after each encode and the final review both use it; a
+    file kept inside the tolerance gets the note `size_cap_within_tolerance` and a log line saying so.
+  - The size prediction widens with it: a film now goes straight to the capped encode when its samples pass 88 pct of
+    the budget (80 pct of the cap plus its tolerance), since a CQ encode landing inside the tolerance is kept.
+  - 0 restores the strict 0.304 behaviour.
+- **The live size watch (option 1A; `SIZE_WATCH`, config `size_watch`).**
+  - While a capped encode runs, `run_encode` projects the picture's finished size from what ffmpeg has written: the
+    total so far, less the sound's share (estimated from the encode's own audio arguments, as `audio_args_bytes`
+    counts it), scaled to the whole film (`size_watch_verdict`).
+  - When the projection passes the cap plus its tolerance for three progress reports in a row (one minute), the
+    encode is stopped there (`RC_SIZE_WATCH`, 123) and the next, tighter size step starts at once: CQ → average
+    bitrate → strict ceiling, the same ladder a finished oversized file climbs. The note is
+    `size_watch_stop_<mode>_at_<pct>`. The strict ceiling is never watched; it cannot overrun.
+  - Average-bitrate encodes are judged from 15 pct in. CQ encodes wander more, so before 50 pct they are stopped only
+    when heading 8 pct past the limit, and from 50 pct at the limit itself (`SIZE_WATCH_CQ_MARGIN`,
+    `SIZE_WATCH_CQ_SURE_PCT`).
+  - If the sound's share cannot be worked out, that attempt runs unwatched, as before.
+- **Replayed on real encodes.** The trace logs' 22 capped encode attempts from 11-05 to 11-08 were replayed through
+  the pipeline's own `size_watch_verdict`, using their logged progress and finished sizes.
+  - **Average-rate encodes are steady.** Their projections held within about 2 pct from 10 pct in. CQ encodes swung up
+    to 10 pct; Star Trek Generations finished at 106 pct of its cap but projected 116 pct at 20-25 pct.
+  - **A first rule wrongly stopped that film.** It judged CQ encodes like average-rate ones, and the 106 pct is inside
+    the tolerance. Hence the CQ margin.
+  - **With the final rule:**
+    - 1 correct stop: Return of the King's CQ encode at 51 pct, saving about half of that encode.
+    - 0 wrong stops, 0 missed, 20 attempts left to finish.
+  - **Four of those encodes would now be kept first time** inside the tolerance, avoiding a second encode each: Akira
+    (102 pct), Batman vs. Robin (101), Lethal Weapon (103) and Star Trek Generations (106).
+- **Checked.** Selftest 414/414 (17 new):
+  - the limit, no cap, tolerance 0, and Akira's 102 pct inside it;
+  - the prediction at 88 pct and Lethal Weapon now encoded at its CQ (it replaces the 0.304 check that sent it
+    straight to the cap);
+  - the watch's verdicts: early, over, ok, already past, nothing written, and the CQ margin before and after 50 pct;
+  - `run_encode` against a stand-in ffmpeg: stops one heading for 120 pct at 15 pct, lets one heading for 95 pct
+    finish, and never stops an unwatched one.
+  - No encode was run for this change. The 11-08 batch running at the time is on 0.304 and is unaffected; 0.305 takes
+    effect from the next run.
+- Installers rebuilt at 0.305 (Windows `.exe`, macOS `.command`); `verify_installers.py` 27/27, no TMDB key in either.
+- Backup of 0.304: `_backup_v0.304_2026-11-08`.
+- **Found in the same research, not changed (Tom chose 1A only).**
+  - The slow 4K encodes (0.6x, NVENC idle about half the time) are bound by the CPU, not the GPU. The `deblock`
+    filter has no slice threading in ffmpeg 8.1.2, so the whole 4K chain waits on one core; one ffmpeg thread
+    measured 94 pct of a core while the rest sat near 25 pct.
+  - The resource log line "the NVENC encoder engine is saturated" is wrong for these films. It trusts single GPU
+    readings, which swing between 0 and 100 pct on an engine fed in bursts.
+  - The 5060 Ti has one NVENC engine, so split-frame encoding does not apply.
+  - Options offered: chunked 4K encodes run in parallel (copied to S: first, to keep to one disk job on P:), a
+    lighter `deblock`, GPU deband and sharpening, and a fix to the resource line.
+
+## Housekeeping — 2026-11-07 (no code change)
+
+Tom: "please clean up all temp files and working directories that are no longer needed."
+
+- **The October trial folders.** `Software_TRT_trial` (3.4 GB, nearly all a Python environment for the TensorRT trial)
+  and `Software_ENC_trial` (90 MB, encoder research) went to the Recycle Bin. Neither is used by the pipeline:
+  TensorRT runs from the main Python, and the code only names them in comments.
+  - Their 122 files that existed nowhere else were first copied to `trial_records_2026-10\<folder>\`, each checked
+    byte-identical: the write-ups (`TRIAL_RESULTS_2026-10-25.md`, `ENCODER_FINDINGS_2026-10-28.md` and the rest), the
+    GPU logs and the test scripts with their results.
+  - So the comments in `av1_pipeline_v0_1.py` that name those folders still lead to the files, under
+    `trial_records_2026-10`.
+- **Also to the Recycle Bin:**
+  - a stray 10-byte file named `encoder=av1_nvenc` in Software (a shell accident on 11-03);
+  - the Python caches;
+  - a scratch folder left on `S:\SCRATCH\av1_scratch` by the run stopped on 11-07.
+- **Kept on purpose.**
+  - The move records (`moved_*`, `moves_*`) and the two journal backups from 11-05. The backups are the undo record
+    for the `_DELETE_*` holding folders, which are still waiting for Tom.
+  - The `_backup_v0.2xx` version folders (2-3 MB each, rollback points), and `Output\` (the 10-29 to 10-31 runs'
+    journal and logs).
+  - The `_DELETE_*` holding folders on Z: are Tom's to empty, because a delete there skips the Recycle Bin.
+
+## 0.304 — 2026-11-07 — third-party AV1 names identified; the size prediction trusted less
+
+Tom (2026-11-07) answered "yes" when asked whether to fix the year-stamp naming problem (and rename those films) and
+add the safety margin to the size prediction.
+
+- **Why the names failed.** Eleven films from the 11-06 and 11-07 runs could not be named and kept their source names.
+  The third-party AV1 releases end in an encode-date stamp such as `...nahomAV103-Jul.-2020`, and guessit read that
+  stamp's year as the film's. Mad Max: Fury Road (2015) was looked up as a 2020 film; Joker got through only because
+  its stamp, 2020, is within a year of 2019. Several are also run together, e.g. `Huntforredoctober19904khdr2160p`,
+  `Notimetodie2021...`, and TMDB's search finds nothing for a title with no spaces.
+- **`av1_metadata.clean_release_name`, used at the top of `parse_path`.**
+  - The `AVdd-Mon.-YYYY` stamp is removed.
+  - A year glued between a title and its tech words is set apart.
+  - A resolution or "4k" glued to letters is split off.
+  - `Thor20114khdr2160pbdrip` now reads as Thor, 2011. Names without the stamp or a glued year are unchanged; the
+    selftest pins four of them.
+- **`av1_metadata.lookup_with_fallbacks`.** When `tmdb_lookup` finds nothing, it tries two more things, and the
+  runtime rule still decides every match:
+  - **Release names stored inside.** The file's container title, and its source's (`release_names_for` in the
+    pipeline), read like a file name. The universe from the real file name is kept. Dune and No Time to Die carry
+    their proper release names.
+  - **A run-together title.** It is compared, with spaces removed, against TMDB's films of its year, most popular
+    first (`GLUED_TITLE_PAGES` 15). "huntforredoctober" matches The Hunt for Red October, and "ghostbustersafterlife"
+    matches Ghostbusters: Afterlife.
+  - Both `tag_and_rename` and the pre-encode `tmdb_meta_for` use it.
+- **`av1_name_overrides.json` (new, beside the pipeline; not shipped in the installer).** It pins TMDB ids to text in a
+  source name, for names nothing can read. An id there is looked up as an explicit id, and the runtime rule still
+  checks it. There are four entries; each TMDB runtime was checked against the file:
+  - Guillermo del Toro's Pinocchio, 555604. The name is mangled ("20222 160P") and the file carries no title.
+  - Star Wars: The Last Jedi, 181808.
+  - Zack Snyder's Justice League, 791373.
+  - Deadpool 2, 383498. This is the Super Duper Cut at 134 min against 120, accepted as an extended cut.
+- **`--metadata-only --only TEXT` (new).** It renames just the named finished files and leaves the rest of the library
+  alone. Without `--only` the pass reads every .mkv in the destination, which is now hundreds of films plus the 74
+  copied originals.
+- **The size prediction's headroom (`SIZE_CAP_PREDICT_HEADROOM` 0.80, config `size_cap_predict_headroom`).**
+  - **The problem.** The samples read low. On 11-06 Return of the King sampled at 96 pct of the cap and came out at
+    115 pct; Lethal Weapon sampled at 86 pct and came out at 103 pct. Each was encoded twice, losing about 2 h and
+    50 min. Actual over sampled ran 1.06 to 1.20.
+  - **The fix.** A film whose samples reach 80 pct of the cap now goes straight to the size-capped encode
+    (`predicted_over_cap`). The log line gives the share.
+- **Checked**
+  - **All 27 third-party AV1 names identified correctly**, through the new path with each source's real runtime. Before
+    the change 7 of the 11-06 batch failed. The first attempt found 24 of 27; *Snyder's Justice League*, *Deadpool 2*
+    and *The Last Jedi* then needed overrides (and *The Last Jedi* a retry after a dropped TMDB request).
+  - **Name validation `t_e8.py`:** 181 exact, 0 different. The 182nd source, the 1080p *Half-Blood Prince*, is now in
+    `duplicates_discarded`. A copy routed through `lookup_with_fallbacks` and reading each source's stored title,
+    with that folder added, gave **182 exact of 182**.
+  - **Selftest 397/397 (11 new):**
+    - the stamp, the glued year and four unchanged names;
+    - the run-together and stored-release-name fallbacks against stand-ins for TMDB;
+    - "nothing found keeps its name";
+    - the Pinocchio override;
+    - the headroom on the two real cases, one comfortable case and no samples.
+
+## 0.303 — 2026-11-05 — the size cap measures the picture only
+
+Tom (2026-11-05): "AUDIO does not count towards total size measurement. Only VIDEO. Make sure the total size
+measurement only counts the video encode compared to origonal file total size measurement, not the audio going
+forward. ... Keep audio settings aside from this one change, as is. Identify any files that have been encoded after
+the size limit was imposed, where audio takes up over 30% of the size and re-que them."
+
+- **What changed.**
+  - **The cap is on the picture.** The finished file's VIDEO TRACK is compared with the source FILE's whole size.
+    The limits are unchanged: +0 pct, or +50 pct and +100 pct for AI upscales.
+  - **Nothing is set aside for sound.** Until 0.303, `plan_size_cap` first took off an estimate of the sound,
+    subtitles and fonts (`nonvideo_bytes`), and the picture got only the rest. A film whose audio ran to 30 pct or
+    more of the file had its picture squeezed by that much: Now You See Me 2's FLAC left it 0.31 GB.
+  - **Before the encode.** The picture's budget is the cap itself (`other` = 0).
+  - **The retry.** The check that triggers the size-capped re-encode reads the picture track (`video_track_bytes`),
+    not the file size.
+  - **The final check.** It logs the picture's size and share of the source file, with the whole file's size
+    alongside, and reviews only a picture that is over.
+  - **Following automatically.** The upscale path's per-chunk budget, the 4K measuring and the 0.301 prediction all
+    read the same budget.
+  - **The 4K budget.** `uhd_budget` (uhd_max_gb or the source's size) no longer subtracts the kept tracks' bitrate
+    either, so the picture gets the whole of it. `uhd_overhead_mbps` and `nonvideo_bytes` are now unused by the
+    pipeline; they are kept, still tested, and still describe what the sound costs.
+  - **Audio settings are not touched.**
+- **The scan.** Every film finished since the cap arrived (0.295, 2026-10-28) was checked. That is 19 films: in both
+  journals, read from the journal backup made before today's moves, measured wherever each file now is.
+  - **Over 30 pct audio: three**, Now You See Me 2 (90.6 pct), Everything Is Illuminated (68.4 pct) and The Godfather
+    (42.5 pct). All three were already re-queued under 0.301, so nothing new was moved.
+  - **Next highest:** Avengers: Endgame 28.3 pct and Spider-Man: Brand New Day 27.5 pct, both under 30 pct and left
+    as they are.
+- **Checked:** selftest 386/386, with 2 new tests:
+  - a 4.5 Mbps DTS track takes nothing from the picture's budget;
+  - the 4K budget takes no sound reservation.
+- **Moved by hand, no code change.** Tom: "re-que those 27 files", meaning the third-party AV1 films copied to the
+  library raw, with no generated subtitles, no boosted a1, and their original names.
+  - 26 were moved; Spartacus, the 27th, was already re-queued under 0.301.
+  - Each raw copy on Z: was checked identical to its source by size and the first and last 4 MiB, then moved with
+    its sidecars to `Z:\2_Storage\_DELETE_raw_av1_copies_2026-11-05`.
+  - Each source went from `temp_EncodedAlready` back into `Movies`, and its journal entry says `requeued`.
+  - 126 moves, none failed. The journal was backed up first to `journal_backup_2026-11-05_before_av1_requeue.json`.
+  - Under 0.302 these get their picture copied untouched and everything else done. The queue now holds 55
+    re-queued films.
+- **Tool fix (2026-11-06), `tools/finished_sources.py`.** It walked the whole source folder, including the set-aside
+  folders (`failed`, `faulted`, `duplicates_discarded`), so it counted 440 sources and offered Scrooged's discarded
+  copy as finished. It now skips them, as the pipeline's `SET_ASIDE_DIRS` does, and counts 370. It then moved the 15
+  sources the 11-06 run finished, with their sidecars (`moved_sources_2026-11-06.txt`).
+
+## 0.302 — 2026-11-05 — AV1 sources at full height: picture copied, everything else done
+
+Tom (2026-11-05): "av1 sources; please still fix audio, subtitles, pull metadata, rename."
+
+- **What changed.** Until now (0.301 included) an AV1 source at 1080 lines or more was skipped whole: no audio
+  layout, no subtitles, no TMDB name or tags, and no copy to the library. Tom had copied 27 of them to Z: by hand.
+  Now (`av1_copy_video`, replacing 0.301's `av1_skip`) such a source goes through the pipeline with its PICTURE
+  STREAM-COPIED (`-c:v copy`), never re-encoded.
+  - **Picture: none of it, because none of it is needed.** No crop, deinterlace, filters, colour conversion, Dolby
+    Vision strip, 4K budget, VMAF gate or size cap. A copied picture cannot be made smaller without re-encoding it,
+    which is the one thing it must not get. If the finished file is bigger than the source, it goes on the review
+    list.
+  - **Everything else, as for any film.** The fixed audio layout and the boosted a1, generated and translated
+    subtitles, the timestamp, duration and audio-length checks, the TMDB lookup, rename, tags and the .info sidecar.
+  - **Not changed.** An AV1 source under 1080 lines is still upconverted (0.301). A `force_reencode` journal entry
+    (Spartacus) is still re-encoded.
+  - `copy_video_plan` turns build_plan's result into the copy plan, named after the stored frame. `build_cmd` emits
+    `-c:v copy` with no hardware decode. `build_plan` skips the 4K budget for a copied picture, so its log no
+    longer claims a budget for something that is never encoded. A journal entry `skipped_av1` from an older version
+    is processed now instead of skipped.
+- **Checked**
+  - Selftest 384/384 (3 new; the AV1 tests were reworded for the copy rule):
+    - the copy plan cancels every picture step;
+    - the command copies the picture with no filter, encoder or `-hwaccel`;
+    - a normal file is unchanged.
+  - **Real run, under 5 min:** a 3-minute stream-copied clip of Bad Boys for Life (AV1, 3840x1606, two English MP3
+    tracks) run through the pipeline into a scratch folder.
+    - The picture was copied, and source and output video packets have the same framemd5.
+    - a1 was the boosted English Opus and a2 the English MP3 copied; the duplicate English track was dropped.
+    - Subtitles came out as Off, English (Whisper) and Japanese (argos).
+    - 99 pct of the source size, done in 0.6 min. The 3-minute clip correctly could not be named, since TMDB has no
+      3-minute Bad Boys for Life.
+  - **A first attempt failed the duration check, correctly.** That clip was cut mid-GOP, so the MP4 hid 3.7 s of
+    pre-roll behind an edit list, and a copy into MKV kept those frames. The duration gate is what stops such a
+    source.
+  - The test folder was removed afterwards.
+
+## 0.301 — 2026-11-05 — faulted folder, AV1 sources under 1080 lines, duplicates, no growth without AI
+
+Tom (2026-11-05): "major faults like that, log and toss in a 'faulted' folder. I will attempt to re-aquire the
+media"; "skip whole UNLESS under 1080 lines, then que for upconversion"; "when duplicates encountered, use the highest
+quality one for the encode, discard the lower quality one"; "make sure only english and japaneese audio is kept
+unless there are no english or japaneese audio tracks"; and, after the size scan: "the goal of the tool is to reduce
+or maintain data usage, not take up more of it. The ONLY time a film should be using more space is if it has been AI
+upconverted and more data has been created." "Make sure you are logging what you've been changing and why it changed
+to the change log."
+
+- **Faulted folder.** Faults where the media is broken, not the tool (`FAULT_STAGES`), now go to the SOURCE folder's
+  `faulted` folder instead of `failed`. The source and its sidecars go there, so it leaves the queue. Anything made
+  from it goes there too, so a broken file never reaches the library, and so does the diagnostic. The journal says
+  `faulted`. Three stages count as faults:
+  - **`timestamps` (new).** Before the file is finished, every video packet's timestamp is read. It is a fault when
+    more than 0.1 pct of the frames (at least 24) share a timestamp. Fanboys had 37,628 of 129,010 frames sharing a
+    timestamp; the right frame count and length passed every other check. A handful under the threshold goes on the
+    review list. An unreadable file is never faulted by this check.
+  - **`source_damaged` and `source_audio_short`** (the source's own sound ends more than 10 min early). These were
+    already "the source is damaged" diagnoses; they now set the source aside as well.
+  - A source moved back out of `faulted` is queued again.
+  - `failed`, `faulted` and `duplicates_discarded` folders are never queued (`SET_ASIDE_DIRS`).
+- **AV1 sources (`av1_skip`).** An AV1 source at 1080 lines or more is still skipped whole. Under 1080 it goes through
+  the pipeline like any other file: upscaled, subtitled, and its audio laid out. An older `skipped_av1` journal entry
+  is re-read. A journal entry marked `force_reencode` is never skipped (Spartacus, below). In the queue now:
+  Masters of the Universe (2026), 800 lines.
+- **Duplicates (`duplicate_decision`, `retire_replaced`).**
+  - **Matching.** Before a source is encoded, its TMDB record is looked up. The lookup is shared with the animation
+    check, so it is still one lookup per film (`tmdb_meta_for`). A finished film counts as the same film only when
+    all three agree: the journal's TMDB id, the TMDB title in the finished file's name, and a runtime within 10 pct.
+    The id alone is not proof: Spider-Man: Far From Home and Avengers: Endgame were both recorded under id 92804.
+  - **Comparing.** The SOURCES are compared (`source_quality`): the wider picture wins, then HDR, then bit depth, then
+    video bitrate.
+  - **Outcome.** A source no better than the finished film is moved to `duplicates_discarded` and not encoded. A
+    better one is encoded; once it has passed every check, the old film and its source are moved there before the
+    new file takes the name. If the old source cannot be found, nothing is moved or encoded and the film goes on the
+    review list.
+  - **Supporting changes.** Finished entries now record `src_q`/`src_dur` for this comparison. Config: `duplicates`,
+    `done_dir` (blank = `temp_EncodedAlready` beside the source folder).
+  - **Dry run** over the 319 queued sources, TMDB and probes only, nothing moved, 312 s. Three duplicates:
+    - The Road is a better source than the film already finished, so it will replace it.
+    - The Fantastic Four: First Steps 1080p WEBRip and Lethal Weapon (BONE) will be set aside; both are already
+      finished from better sources.
+- **Size: nothing grows unless AI upscaled.**
+  - **The scan.** 67 of 228 finished films were bigger than their source. 37 were AI upscaled (allowed). 30 were not:
+    23 passed through or repaired, 6 lanczos upscaled, and Back to the Future III enlarged to 2160 by the old pad
+    band. The worst were Black Hawk Down 242 pct, Blade Runner 221 pct and Trainspotting 185 pct.
+  - **The cause.** 0.295's cap allowed +50 pct on every file.
+  - **The new cap.** `size_cap_bytes(..., ai=)`: a file that is not AI upscaled is now capped at its source's size
+    (`SIZE_CAP_PCT_DIRECT` 0; -1 turns it off). AI upscales keep +50 pct (+100 pct for 720p sources). Lanczos
+    upscales are not AI, so they get the 0 pct cap. The 4K budget's measuring already counts the hard cap, so a
+    repaired 4K source (Akira) can no longer aim past its source either.
+  - **Predicted, not encoded twice (`SIZE_CAP_PREDICT`).** Before a capped file that is not AI upscaled encodes, 5 x
+    10 s samples at its planned CQ give its picture bitrate; a 4K master reuses the 0.300 measurement. If that is
+    over what the cap leaves the picture, the encode goes straight to the size-capped VBR attempt instead of a whole
+    CQ encode that is then thrown away. Checked on Everything Is Illuminated: CQ 23 sampled 3,631 kbps against a
+    2,141 kbps budget, in 22 s. Its 11-05 encode had done exactly that the slow way: a full CQ 23 encode over the
+    cap, then a second encode at 1,233 kbps.
+- **Audio languages.** Already true and now pinned by tests. With English, the tracks kept are English (a1 boosted,
+  a2 original) and Japanese (a3). With no English, one track is kept, Japanese first. A scan of all 255 AV1 files
+  on Z: found no other language, apart from one third-party AV1 copy (Pinocchio) whose only track is untagged.
+- **Padded or awkward LOSSY tracks become Opus at the source's own bitrate, not FLAC (`audio_slot_args`,
+  `opus_srcrate`).** Tom ruled "Opus, source bitrate" when asked.
+  - **Why.** A lossy original track that ends before the picture gets silence added, so it cannot be copied. The
+    same goes for a codec outside `AUDIO_COPY_OK`. Since 0.297 both became FLAC, and decoded lossy 5.1 as FLAC runs
+    about 2.5 Mbps. On Now You See Me 2 that track was 2.81 GB of a 3.33 GB file (from a 189 kbps AAC), and the
+    size cap left the picture 0.31 GB, about 320 kbps. Everything Is Illuminated (1.84 GB of FLAC) and The Godfather
+    (1.20 GB) were the same.
+  - **Now.** Such a track is Opus at the source track's bitrate: at least 32 kbps a channel and at most Opus's
+    256. A track with no stated rate gets the usual Opus rate for its channels. Channel mapping family 1 is set for
+    surround. Lossless masters still become FLAC; a1 is unchanged.
+  - **Checked.** Selftest (4 tests), and 20 s of Now You See Me 2's real source run through the built arguments,
+    sound only. ffmpeg rc 0; a2 came out Opus 5.1 at 192 kbps, against the source's 189 kbps AAC.
+- **Re-queued all 26 remaining films that were bigger than their source without AI upscaling** (Tom: "Re-queue all
+  26"). They are the 21 passed-through or repaired, the 4 lanczos-upscaled and Back to the Future III, from
+  Trainspotting at 185 pct to Star Trek Generations at 101 pct. Their finished files and sidecars went to
+  `Z:\2_Storage\_DELETE_reencode_replaced_2026-11-05`, their sources went back into Movies, and the journal says
+  `requeued`. 125 moves, none failed, all listed in `moves_2026-11-05_0.301.txt`. With Black Hawk Down, Blade Runner
+  and Spartacus that makes 29 to re-encode.
+
+**Moved by hand on 2026-11-05.** Nothing was deleted; the list is in `moves_2026-11-05_0.301.txt`. The journal was
+backed up first to `journal_backup_2026-11-05_before_0.301_moves.json`.
+- **Fanboys** (the timestamp fault) went to `Movies\faulted`: its source, its finished file and a note. The source
+  itself checked clean, so moving it back out re-queues it.
+- **Re-queued at Tom's request** (finished files too big): Black Hawk Down (20.6 GB from 8.5) and Blade Runner 1982
+  (16.8 GB from 7.6). Spartacus (17.3 GB) was never encoded; it was already AV1 and only copied. Their finished files
+  went to `Z:\2_Storage\_DELETE_reencode_replaced_2026-11-05` and their sources back into `Movies`. The journal says
+  `requeued`, with `force_reencode` on Spartacus.
+- **Duplicates finished twice:** the 1080p Dark Knight Rises and the 1080p Half-Blood Prince, both from 1080p
+  sources, went to `Movies\duplicates_discarded`, with their sources. The 2160p and 1600p versions from 4K sources
+  stay. Scrooged's identical second remux copy and its lower-quality H.265 re-encode went there too.
+- **The 10-29 bulk copy:** the 245 originals under 1080 lines, with 464 sidecars, went to
+  `Z:\2_Storage\_DELETE_lowres_copies_2026-11-05` (`moved_lowres_copies_2026-11-05.txt`). Each one was first checked
+  against its source on P: by name, size, and the first and last 4 MiB.
+- **Driver 621.14** (installed 11-04 20:02, was 610.88). Checked without encoding: the encoder options, CUDA,
+  TensorRT 11.4 and both cached upscaler engines load. The 11-05 run on it finished 9 encodes and 8 Whisper runs
+  with no driver errors.
+
+**Checked**
+- Selftest 381/381 (26 new). The tests cover:
+  - the AV1 rule, including 720 targets and `force_reencode`;
+  - the timestamp counter on Fanboys' 41/0/84/42 pattern, one stray duplicate (not a fault) and an unreadable file;
+  - the quality order;
+  - six duplicate decisions on a stand-in library: discard with its sidecar, replace, a different cut, the
+    92804-style id clash, retiring the old film, and an old source that cannot be found;
+  - set-aside folders not queued;
+  - the 0 pct cap and its off switch;
+  - the four audio-language cases.
+- No film was encoded for these checks. The real-media steps were the duplicate dry run (nothing moved) and the
+  size prediction's samples (22 s).
+
+## 0.300 — 2026-11-03 — 4K films are measured before encoding, not predicted
+
+Tom (2026-11-03) asked why Spider-Man: Brand New Day shrank to 17 pct of its source while Akira grew to 150 pct, then
+chose the first fix offered: make the size prediction right so clean 4K sources get the quality the budget allows.
+
+- **What was wrong.** The 4K budget predicted size from ONE number (`UHD_BPP_REF`, measured on a grainy 1988 film
+  scan), the same for every title. On the 11-03 run, Spider-Man (clean digital, 3832x1600) was predicted at 7.87 Mbps
+  at CQ 32 and came out at about 3.1. The budget believed it had no room and drove it to the quality floor, CQ 32,
+  when the film had room for more than twice the bits.
+- **What it does now.** After the hard size cap is worked out and before the encode, a 4K master is sampled:
+  - Five 10 s windows, spread from 3 to 97 pct of the runtime, are encoded with the film's real command (`build_cmd`:
+    the same filters, encoder, colour and VBV ceiling), picture only. The samples are deleted.
+  - The first sample runs at the planned CQ. Then the film's own measured curve picks the next CQ to try, up to three
+    rounds (`uhd_measure_next`).
+  - The encode uses the best CQ whose measured rate is at least 8 pct under the picture's budget (`UHD_MEASURE_AIM`
+    0.92). That budget is the 4K budget or the hard cap's picture budget, whichever is smaller.
+  - It is never better than the tier table's own CQ, and never worse than `uhd_cq_ceil` (32). A failed sample leaves
+    the planned CQ exactly as it was.
+  - New: `uhd_measure_model`, `uhd_measure_next`, `uhd_measure_pick`, `uhd_measure_fit`, `uhd_sample_mbps`. The plan
+    now carries `uhd_cq_start` and `uhd_repairing`. Config `uhd_measure = 1` (0 restores the prediction alone). Two
+    log lines show every measured rate and the chosen CQ, and the plan notes say `uhd_measured_cq_A_to_B` or
+    `uhd_measured_cq_A_kept`.
+- **Nothing else moves.** Files under 4K, the upscale path, sound, sync, the size cap and the soft-cap rule are
+  untouched.
+
+**Checked**
+- Selftest 355/355 (11 new). The search was tested on stand-in films: a Spider-Man-shaped source gets CQ 27 instead
+  of 32 in three samples; an over-budget one stays at 32 after one; a tiny one stops at the tier's CQ; an
+  under-prediction is corrected upward to no worse than 32; a failed sample changes nothing. The sample command,
+  with the seek, cut and no-sound options taken out, matches the real encode's command word for word.
+- Real sources, sampling only (the films were not re-encoded):
+  - **Spider-Man: Brand New Day:** CQ 32 = 3.25 Mbps (the full film measured about 3.1), CQ 28 = 4.86, CQ 25 =
+    6.54. It would encode at **CQ 25** against a 7.37 Mbps picture budget. 105 s.
+  - **Akira:** CQ 32 = 5.11 Mbps against a 3.81 Mbps hard-cap budget. It stays at **CQ 32**, the floor, and the
+    hard cap's re-encode still applies, as on 11-03. 96 s.
+
+## 0.299 — 2026-11-02 — no-upconversion files run first; 720p and 480p targets
+
+Tom (2026-11-01): "next time the tool runs, scan the folder for all the content that does not need upconverting and
+run that content before running anything that needs an up conversion"; "put in the gui dropdown, settings for
+producing outputs at 720p and 480p" (asked whether as AVI: "Both MKV AV1, no AVI").
+
+- **Run order.** `order_upscale_last`:
+  - Before the first file, each queued source's stored picture height is read from its header. On the 334-file
+    library that took 27 s, and files the journal already counts as done, skipped or failed are not read.
+  - Under the standard height (1080, or the 720/480 target) is "to upconvert". Those run after everything else;
+    each group keeps the largest-first order.
+  - A film whose bars are baked into a full-height frame only shows it needs upconverting once its crop is measured.
+    `process_file` then returns `deferred` before any subtitle or encode work, and the run appends it to the back of
+    the queue (journal status `deferred_upscale`).
+  - Config `upscale_last = 1`; 0 restores one largest-first queue.
+  - On the current library: 67 files needing no upconversion first, then 267 to upconvert.
+- **720p and 480p targets.** `target_res` / `--target-res` / the GUI dropdown now offer 720 and 480 besides 1080 and
+  2160. They finish EVERY file at that height: bigger pictures brought down, smaller ones upscaled to it, AI upscaler
+  included (its single reduction and `pick_sr_scale` follow the target). The output is the same AV1 MKV.
+  `std_lines()` / `scale_to_lines()` replace the hard-coded 1080 in the plan builder, the upscaler tail and the run
+  order. 1080 and 2160 behave exactly as before.
+
+**Checked** (2026-11-02):
+- Selftest **344/344**:
+  - run order: the right grouping and order, journal-done files not probed, deferral before any work is spent;
+  - every 720/480 path: down from 1080 and 2160, up from 480 and 360, AI upscale factor at 720.
+- Real encodes, from a test copy of the code with TMDB off: a 25 s 1080p clip (Memento) and a 50 s DVD clip (Year
+  of the Carnivore) in one queue.
+  - Target 720: 1690x720 and 1310x720.
+  - Target 480: 1128x480 and 872x480.
+  - Both runs: the 1080p film first, the DVD (AI upscale, frame check exact) second.
+
+Not changed: the 4K mode's pass-through rule, the size caps, the audio.
+
 ## 0.298 — 2026-10-28 — above 1080 lines is pass-through; a1 halfway dynamics; NVENC's full bitrate range
 
 Tom (2026-10-28): "anything above 1080 vertical lines, after any bars or modifications are made, is to be purely

@@ -40,7 +40,7 @@ NOWIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 import urllib.request
 
 # Moves with av1_pipeline_v0_1.VERSION, which selftest enforces.
-VERSION = "0.298"
+VERSION = "0.309"
 
 NET_TIMEOUT = 60
 # Whisper needs a ggml model from whisper.cpp. Bigger is better and

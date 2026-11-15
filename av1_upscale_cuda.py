@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # =====================================================================
-# av1_upscale_cuda.py   V0.298   2026-10-28
+# av1_upscale_cuda.py   V0.309   2026-11-14
 #
 # Real-ESRGAN on CUDA, as a drop-in replacement for
 # realesrgan-ncnn-vulkan.
@@ -47,7 +47,7 @@ import sys
 import time
 from pathlib import Path
 
-VERSION = "0.298"
+VERSION = "0.309"
 
 MODEL_URLS = {
     "realesr-animevideov3":

@@ -74,7 +74,7 @@ namespace AV1PipelineSetup
         };
 
         private const string ConfigResource = "payload.av1_pipeline_config.txt";
-        private const string PipelineVersion = "0.298";
+        private const string PipelineVersion = "0.309";
 
         // Python packages the pipeline imports. psutil and argostranslate
         // were BOTH missing from the previous installer's pip line while

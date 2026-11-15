@@ -64,8 +64,9 @@ AUDIO_MODES = ["auto", "copy", "opus", "aac"]
 # Lines of actual picture to target. 4K is the default since 0.297: a
 # picture taller than 1080 lines passes through at its own size (0.298);
 # everything at or under 1080 lines finishes at 1080p either way.
-TARGET_RES = ["1080p", "4K"]
-TARGET_RES_FLAG = {"1080p": "1080", "4K": "2160"}
+TARGET_RES = ["1080p", "4K", "720p", "480p"]
+TARGET_RES_FLAG = {"1080p": "1080", "4K": "2160", "720p": "720",
+                   "480p": "480"}
 
 # Initial selections for the combo boxes.
 #
@@ -148,6 +149,8 @@ def build_args(py, pipeline, s):
     tr = TARGET_RES_FLAG.get((s.get("target_res") or "").strip())
     if tr:
         a += ["--target-res", tr]
+    if s.get("cap_res"):
+        a.append("--cap-res")
     if s.get("no_subs"):
         a.append("--no-subs")
     if s.get("force"):
@@ -357,6 +360,23 @@ TIPS = {
               "A temporal stabiliser runs after the blend as well. Turn "
               "that off in the config file if you ever need to.",
 
+"capres": "Make the Target a hard ceiling: nothing finishes taller "
+          "than it.\n\n"
+          "The Target already brings every taller film down to it - "
+          "except a film that is already AV1, whose picture is normally "
+          "copied untouched at its own size, however tall. With this "
+          "ticked, an AV1 film taller than the Target is encoded down "
+          "to it like any other. Example: Target 1080p with a 4K AV1 "
+          "film gives a 1080p file instead of a 4K one.\n\n"
+          "Smaller films are still upconverted exactly as before, and "
+          "an AV1 film at or under the Target is still copied. Unticked "
+          "changes nothing.\n\n"
+          "Re-encoding an AV1 picture costs a little quality, which is "
+          "why copying is the default.\n\n"
+          "This box starts from cap_to_target in "
+          "av1_pipeline_config.txt every time the window opens, and a "
+          "change here applies to this run only.",
+
 "nosr": "Skip the AI upscaler and use lanczos instead.\n\n"
         "Lanczos is an ordinary maths based resize. It is far faster, "
         "measured in minutes rather than hours, and noticeably softer. "
@@ -383,6 +403,9 @@ TIPS = {
              "lines, a 1440p source stays 1440p. Only a picture taller "
              "than 2160 lines comes down to 2160. 1080p brings every "
              "source to 1080, taller ones included.\n\n"
+             "720p and 480p finish EVERY file at that height - bigger "
+             "ones brought down, smaller ones upscaled to it - as the "
+             "same AV1 MKV. For a small screen or a slow link.\n\n"
              "Nothing is scaled up past 1080 lines. A DVD or a 1080p "
              "Blu-ray is still finished at 1080p - the AI upscaler "
              "never aims above 1080 lines, because inventing 4K detail "
@@ -446,6 +469,7 @@ class App:
         self.analyze = tk.BooleanVar(value=False)
         self.retry = tk.BooleanVar(value=False)
         self.no_sr = tk.BooleanVar(value=False)
+        self.cap_res = tk.BooleanVar(value=False)
         self.no_subs = tk.BooleanVar(value=False)
         self.force = tk.BooleanVar(value=False)
         self.limit = tk.StringVar(value="0")
@@ -522,7 +546,10 @@ class App:
             TIPS["targetres"]).pack(side="left")
         tip(ttk.Combobox(sr_row, textvariable=self.target_res, width=7,
                          values=TARGET_RES, state="readonly"),
-            TIPS["targetres"]).pack(side="left", padx=(4, 12))
+            TIPS["targetres"]).pack(side="left", padx=(4, 6))
+        tip(ttk.Checkbutton(sr_row, text="Cap at target",
+                            variable=self.cap_res),
+            TIPS["capres"]).pack(side="left", padx=(0, 12))
         tip(ttk.Label(sr_row, text="Audio"),
             TIPS["audio"]).pack(side="left")
         tip(ttk.Combobox(sr_row, textvariable=self.audio_mode, width=7,
@@ -683,6 +710,7 @@ class App:
                  "no_sr": self.no_sr.get(),
                  "no_subs": self.no_subs.get(),
                  "target_res": self.target_res.get(),
+                 "cap_res": self.cap_res.get(),
                  "force": self.force.get(), "sr_model": self.sr_model.get(),
                  "limit": self.limit.get(), "minfree": self.minfree.get(),
                  "log_dir": self.log_dir_value(),
@@ -840,14 +868,17 @@ class App:
         # explicitly not to. Settings the operator owns per run stay
         # saved; settings that define the library do not.
         self.no_sr.set(as_bool(cfg.get("no_sr")))
+        # the cap is library policy too: from the config on every launch,
+        # never read back from gui_settings.json
+        self.cap_res.set(as_bool(cfg.get("cap_to_target")))
         # target_res joins them for the same reason. Which resolution the
         # library is mastered at is not a per-run preference, and a 4K
         # batch left selected would quietly upgrade every later run.
         tr = re.sub(r"[^0-9]", "", str(cfg.get("target_res", "")))
         # an explicit 1080 in the config must still read as 1080p now
         # that the default is 4K
-        self.target_res.set("4K" if tr == "2160" else
-                            "1080p" if tr == "1080" else DEFAULT_TARGET_RES)
+        self.target_res.set({"2160": "4K", "1080": "1080p", "720": "720p",
+                             "480": "480p"}.get(tr, DEFAULT_TARGET_RES))
         # the config key is the positive form, the checkbox the negative
         self.no_subs.set(not as_bool(cfg.get("subs_generate"), True))
         # a log_dir in the config shows up as Custom unless it is blank

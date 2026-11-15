@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # =====================================================================
-# av1_pipeline_v0_1.py   V0.298   2026-10-28
+# av1_pipeline_v0_1.py   V0.309   2026-11-14
 #
 # The build number lives in VERSION below and moves by 0.001 on every
 # change. This banner had read "V0.16 2026-08-02" for eight builds.
@@ -76,6 +76,8 @@
 
 import argparse
 import collections
+import csv
+import io
 import concurrent.futures as cf
 import ctypes
 import hashlib
@@ -129,8 +131,8 @@ from pathlib import Path
 # source language tags were believed over the text. Plus the specified
 # fixed layout: a1 English boosted, a2 English original, a3 Japanese
 # unboosted; s1 forced/English/blank, s2 English, s3 Japanese.
-VERSION = "0.298"
-VERSION_DATE = "2026-10-28"
+VERSION = "0.309"
+VERSION_DATE = "2026-11-14"
 IS_WIN = platform.system() == "Windows"
 
 # ---------------------------------------------------------------------
@@ -165,6 +167,47 @@ AUDIO_MODES = ("auto", "copy", "opus", "aac")
 # does it in hardware instead. Frames still return to system memory so
 # the CPU filters are unaffected.
 HWACCEL = "auto"            # auto, cuda, none
+
+# ONE GPU JOB AT A TIME (0.309, Tom, 2026-11-14: "Don't run more than one
+# gpu action at the same time, don't run more than one cpu action at the
+# same time; but make sure they are both running beside each other", and,
+# asked whether transcription should move to the CPU or wait its turn:
+# "run in cue on GPU"). Every job that works the graphics card takes this
+# lock: the encode, the sample encodes, the AI upscale, whisper and the
+# visual check's decode. The background pass (one thread, so one CPU job)
+# still prepares the next film beside the encode - probe, crop analysis,
+# the audio mix for transcription, the Japanese translation - and its
+# whisper step simply waits here until the card is free.
+# (Before this, whisper overlapped the encode on purpose: measured then
+# as near free, 10.9 s together against 10.6 s for the encode alone.)
+GPU_LOCK = threading.RLock()
+
+
+def one_gpu_job(fn):
+    """Decorator: the wrapped function holds the GPU queue while it runs."""
+    import functools
+
+    @functools.wraps(fn)
+    def held(*a, **k):
+        with GPU_LOCK:
+            return fn(*a, **k)
+    return held
+
+
+def whisper_in_gpu_queue(*a, **k):
+    """SB.whisper_srt, run when the graphics card is free (0.309)."""
+    import av1_subs as SB
+    # whisper_srt(ffmpeg, wav, model, lang, out_srt, use_gpu, queue, log)
+    lg = k.get("log") or (a[7] if len(a) > 7 else None)
+    if not GPU_LOCK.acquire(blocking=False):
+        if lg:
+            lg.info("    transcription is waiting for the graphics card "
+                    "(one GPU job at a time)")
+        GPU_LOCK.acquire()
+    try:
+        return SB.whisper_srt(*a, **k)
+    finally:
+        GPU_LOCK.release()
 STALL_TIMEOUT_SEC = 420
 # Language policy. A Blu-ray remux ships every dub, and carrying 15 of
 # them means 15 concurrent encoders and gigabytes of audio nobody plays.
@@ -287,6 +330,9 @@ NVENC_TF_LEVEL = 4
 # quality, bigger files (about 12 pct a step). 0 = same as live action.
 # The size cap still applies on top.
 ANIM_CQ_OFFSET = 0
+# Run everything that needs no upconversion before anything that does
+# (0.299, Tom). See order_upscale_last. False keeps plain largest-first.
+UPSCALE_LAST = True
 HQ_SOURCE_BOOST_PCT = 30
 HQ_SOURCE_MIN_H = 2000        # source height that counts as 4K class
 HQ_SOURCE_MIN_DEPTH = 10
@@ -369,6 +415,50 @@ EXT_RANK = {".m2ts": 0, ".mts": 1, ".ts": 2, ".vob": 3, ".rm": 4,
 
 MIN_FILE_BYTES = 5 * 1024 * 1024          # anything smaller is ignored
 MIN_FREE_BYTES = 20 * 1024 ** 3           # hard floor of free dest space
+
+# SET-ASIDE FOLDERS inside the SOURCE folder (0.301, Tom, 2026-11-05).
+# None of them is queued; a source moved back out of one is queued again.
+#   failed                an encode the tool could not finish (as before)
+#   faulted               "major faults like that, log and toss in a
+#                         'faulted' folder. I will attempt to re-acquire
+#                         the media." The source, whatever was made from
+#                         it and a report of what was wrong. A broken
+#                         finished file (FAULT_STAGES) lands here, never
+#                         in the library.
+#   duplicates_discarded  "when duplicates encountered, use the highest
+#                         quality one for the encode, discard the lower
+#                         quality one." The lower source - and, when a
+#                         better source replaces a finished film, the old
+#                         finished file - are moved here, not deleted.
+# They live with the sources (P:) so nothing set aside shows up in the
+# library, and emptying them goes through the Recycle Bin.
+FAULTED_DIR = "faulted"
+DUPLICATES_DIR = "duplicates_discarded"
+SET_ASIDE_DIRS = ("failed", FAULTED_DIR, DUPLICATES_DIR)
+# The stages that mean "the media is broken", not "the tool failed":
+#   timestamps          the finished picture has frames sharing a
+#                       timestamp (Fanboys, 11-05: 37,628 of 129,010 -
+#                       it plays as judder and every other check passed)
+#   source_damaged      the source cannot be laid out on a timeline
+#   source_audio_short  the source's own sound stops more than
+#                       audio_tail_pad_max_sec before its picture
+FAULT_STAGES = ("timestamps", "source_damaged", "source_audio_short")
+# A finished picture is faulted when more frames than this share a
+# timestamp: a share of the frames, with a floor of one second at 24 fps.
+# Every healthy film checked on 11-05 (16 of them) had none at all.
+TS_FAULT_SHARE = 0.001
+TS_FAULT_MIN = 24
+# Duplicates: the same film (TMDB id, AND its title in the finished
+# file's name, AND a runtime within DUP_RUNTIME_TOL - two different
+# Marvel films once shared an id) already finished or arriving again.
+# The better source is the wider picture, then HDR, then the higher bit
+# depth, then the higher video bitrate. Config duplicates = 0 turns it
+# off. done_dir is where finished films' sources are kept (Tom moves
+# them to temp_EncodedAlready); blank means that folder beside the
+# source folder, when it exists.
+DUPLICATES_ACTION = True
+DUP_RUNTIME_TOL = 0.10
+DONE_DIR = ""
 
 ANALYSIS_WINDOWS = 12                     # sample windows per file
 ANALYSIS_WIN_SEC = 4.0                    # seconds per sample window
@@ -685,6 +775,20 @@ TMDB_GENRE_ANIMATION = 16
 REPAIR_DENOISE = "hqdn3d=1.6:1.2:2.5:2.5"
 REPAIR_DEBAND = "deband=1thr=0.011:2thr=0.011:3thr=0.011:4thr=0.011:range=14:blur=1"
 SCALE_1080 = "scale=-2:1080:flags=lanczos+accurate_rnd+full_chroma_int"
+
+
+def scale_to_lines(h):
+    """The standard scaler to h lines of picture, width following."""
+    return "scale=-2:%d:flags=lanczos+accurate_rnd+full_chroma_int" % h
+
+
+def std_lines():
+    """The standard picture height everything at or below it finishes at:
+    1080, or 720 / 480 when target_res asks for them (0.299, Tom: "put in
+    the gui dropdown, settings for producing outputs at 720p and 480p").
+    In 2160 mode a picture over 1080 lines passes through and the rest
+    finishes at 1080, as before."""
+    return TARGET_RES if TARGET_RES in SMALL_TARGETS else 1080
 SCALE_2160 = "scale=-2:2160:flags=lanczos+accurate_rnd+full_chroma_int"
 
 # ---------------------------------------------------------------------
@@ -699,6 +803,24 @@ SCALE_2160 = "scale=-2:2160:flags=lanczos+accurate_rnd+full_chroma_int"
 # preference, so it lives here and in the config and the GUI is
 # deliberately barred from persisting it - see bug 22.
 TARGET_RES = 2160
+# THE TARGET AS A HARD CEILING (0.307, Tom, 2026-11-14: "include a
+# checkbox in the gui to cap the output resolution to the desired
+# setting"; asked what it should do, he chose "hard ceiling, AV1 too").
+# The target already brings every taller source down - except an AV1
+# source, whose picture is copied at its own size (0.302) however tall.
+# With this on, an AV1 source taller than the target is re-encoded down
+# to it like anything else, so nothing finishes taller than the target.
+# Off (default) is the 0.306 behaviour exactly. Config cap_to_target,
+# command line --cap-res, the GUI's "Cap at target" box.
+CAP_TO_TARGET = False
+# An HDR source under the standard height is encoded at its own size, not
+# stretched to it (0.309; see build_plan). Config hdr_keep_own_size; 0 is
+# the 0.308 behaviour (lanczos stretch).
+HDR_KEEP_OWN_SIZE = True
+# Smaller standards (0.299): target_res 720 or 480 finishes EVERY file at
+# that many lines of picture - bigger ones brought down, smaller ones
+# upscaled to it - in the same AV1 MKV as always.
+SMALL_TARGETS = (720, 480)
 # What counts as a true 4K SOURCE - since 0.298 this decides only whether
 # the 4K artifact repair (deblock) may run; the size rule is the height
 # rule above. Measured on WIDTH rather than height because width is invariant to
@@ -753,6 +875,28 @@ UHD_OVERHEAD_MBPS = 2.5
 UHD_BPP_REF_CQ = 27
 UHD_BPP_REF = 0.1157
 UHD_CQ_STEPS_PER_HALVING = 4.5
+# MEASURE THE FILM, NOT THE REFERENCE (0.300, Tom, 2026-11-03). The
+# prediction above is one title's number for every title. The 11-03 run
+# showed what that costs: Spider-Man: Brand New Day (clean digital,
+# 3832x1600) was predicted at 7.9 Mbps at CQ 32 and came out at 3.1, so
+# the budget drove it to the quality floor while it had room for more
+# than twice the bits. Before a 4K master encodes, a few short windows
+# are now encoded with the film's own filters and encoder settings, and
+# the CQ is chosen from what they actually measure:
+#   - never below the tier table's own CQ (the budget only gives back
+#     quality it took away, it never adds more than the tier wanted)
+#   - never above UHD_CQ_CEIL (the floor is unchanged)
+#   - aimed UHD_MEASURE_AIM under the budget, since a sample is a sample
+#   - the hard size cap's picture budget counts too, so a starved source
+#     is not given a CQ the hard cap would only re-encode away
+# Windows are 10 s: about NVENC's default keyframe interval, so a sample
+# carries keyframes at the film's own rate. A probe that fails leaves
+# the planned CQ exactly as it was. Config uhd_measure = 0 turns it off.
+UHD_MEASURE = True
+UHD_MEASURE_WINDOWS = 5
+UHD_MEASURE_SEC = 10.0
+UHD_MEASURE_PROBES = 3
+UHD_MEASURE_AIM = 0.92
 # SIZE CAP ON EVERY FILE (0.295, Tom, 2026-10-28): "never more than +50%
 # the file size of the original file, even after the uprez. For sources
 # at 720p, +100%." Upscaled small sources were coming out far larger than
@@ -769,8 +913,113 @@ UHD_CQ_STEPS_PER_HALVING = 4.5
 #                 afterwards would mean upscaling the film again.
 # 720p class is decided on the SOURCE's stored width, which survives
 # letterboxing: 1280x720 and 1280x528 are both 720p releases.
-SIZE_CAP_PCT = 50             # +50 pct of the source file, all sources...
+SIZE_CAP_PCT = 50             # AI upscales: +50 pct of the source file...
 SIZE_CAP_PCT_720 = 100        # ...except 720p ones, which get +100 pct
+# EVERYTHING ELSE MAY NOT GROW (0.301, Tom, 2026-11-05): "the goal of the
+# tool is to reduce or maintain data usage, not take up more of it. The
+# ONLY time a film should be using more space is if it has been AI
+# upconverted and more data has been created." A file that is not AI
+# upscaled - passed through, brought down, repaired, or scaled up with
+# lanczos - is capped at its source's own size (+0 pct). The 11-05 scan
+# found 30 finished films over their source this way, up to 185 pct.
+# -1 switches this cap off; the AI caps above are separate.
+SIZE_CAP_PCT_DIRECT = 0
+# Before a capped file that is not AI upscaled encodes, short samples
+# at its planned CQ say whether it would land over the cap. If it would,
+# it goes straight to the size-capped encode, instead of encoding at the
+# CQ, finding the file too big, and encoding the whole film again.
+SIZE_CAP_PREDICT = True
+# HEADROOM (0.304, Tom, 2026-11-07: "yes" to the margin). The samples
+# read LOW: on the 11-06 run Return of the King sampled at 96 pct of the
+# cap and came out at 115 pct; Lethal Weapon sampled at 86 pct and came
+# out at 103 pct - a whole second encode each, about 2 h and 50 min.
+# Actual over sampled ran 1.06-1.20 across the run, so a film whose
+# samples reach this share of the cap goes straight to the size-capped
+# encode (1 / 1.2 = 0.83, rounded down for room).
+SIZE_CAP_PREDICT_HEADROOM = 0.80
+
+
+# The normal encode keeps the source's own frame timestamps instead of
+# letting ffmpeg round them to a one-tick-per-frame clock (0.306; see
+# build_cmd). Config keep_source_timestamps; 0 is the 0.305 behaviour.
+KEEP_SOURCE_TIMESTAMPS = True
+# TOLERANCE (0.305, Tom, 2026-11-08: "allow a ~10% buffer on size
+# caps"). Every encode still AIMS at the cap; a picture that lands up to
+# this far past it is accepted instead of being encoded again. Akira on
+# 11-08 came out at 102 pct of its source and was encoded a second time
+# (3 h 22 min) for 2 pct. Applies to every cap, AI or not.
+SIZE_CAP_TOLERANCE_PCT = 10
+# THE LIVE SIZE WATCH (0.305, option 1A). While a size-capped encode
+# runs, the picture's size so far is projected to the end of the film; a
+# projection past the cap plus its tolerance stops the encode early and
+# goes straight to the next, tighter size step, instead of finishing a
+# file that will be thrown away. Judged from SIZE_WATCH_FROM_PCT of the
+# film on, and only after SIZE_WATCH_TICKS progress reports in a row
+# (20 s apart) all say over, so one busy scene cannot trigger it.
+# A CQ encode's rate wanders far more than an average-rate one's
+# (replayed on the 22 capped encodes of 11-05..11-08: average-rate
+# projections held within ~2 pct from 10 pct in; CQ ones swung up to 10
+# pct, and one that finished at 106 pct of its cap - inside the tolerance
+# - projected 116 pct at 20-25 pct). So a CQ encode is stopped before
+# SIZE_WATCH_CQ_SURE_PCT only when heading SIZE_WATCH_CQ_MARGIN past the
+# limit, and from there on at the limit itself.
+SIZE_WATCH = True
+SIZE_WATCH_FROM_PCT = 15.0
+SIZE_WATCH_TICKS = 3
+SIZE_WATCH_CQ_MARGIN = 1.08
+SIZE_WATCH_CQ_SURE_PCT = 50.0
+
+
+def size_cap_limit(sc):
+    """Bytes the picture may reach before it counts as over its cap.
+
+    The cap plus SIZE_CAP_TOLERANCE_PCT (0.305). 0 when there is no cap.
+    """
+    cap = int((sc or {}).get("cap") or 0)
+    if cap <= 0:
+        return 0
+    return int(cap * (1.0 + max(0, SIZE_CAP_TOLERANCE_PCT) / 100.0))
+
+
+def size_watch_verdict(total_bytes, pos_s, dur_s, other_bps, limit_bytes,
+                       steady=True):
+    """Project the picture's finished size from an encode in progress.
+
+    total_bytes: what ffmpeg has written so far (picture and sound).
+    pos_s: how far into the film it is, in seconds. other_bps: bytes per
+    second that are not picture (the sound, estimated). limit_bytes: what
+    the picture may reach (size_cap_limit). steady: an average-bitrate
+    encode, whose projection holds; False for a CQ encode, which is given
+    SIZE_WATCH_CQ_MARGIN of room until SIZE_WATCH_CQ_SURE_PCT.
+
+    Returns:
+        tuple: (state, projected_picture_bytes). state is "early" before
+        SIZE_WATCH_FROM_PCT, "over" when the picture so far already
+        passes the limit or its projection does, otherwise "ok".
+    """
+    if limit_bytes <= 0 or dur_s <= 0 or pos_s <= 0 or total_bytes <= 0:
+        return "early", 0
+    pic = max(0.0, float(total_bytes) - float(other_bps) * pos_s)
+    proj = pic / pos_s * dur_s
+    if pic > limit_bytes:
+        return "over", int(proj)
+    at = 100.0 * pos_s / dur_s
+    if at < SIZE_WATCH_FROM_PCT:
+        return "early", int(proj)
+    room = 1.0 if (steady or at >= SIZE_WATCH_CQ_SURE_PCT) \
+        else SIZE_WATCH_CQ_MARGIN
+    return ("over" if proj > limit_bytes * room else "ok"), int(proj)
+
+
+def predicted_over_cap(est_mbps, cap_kbps):
+    """Should the encode go straight to the size-capped one? (0.301, 0.304)
+
+    cap_kbps is the picture's budget; from 0.305 the tolerance widens it,
+    since a CQ encode that lands inside the tolerance is kept.
+    """
+    cap_kbps = cap_kbps * (1.0 + max(0, SIZE_CAP_TOLERANCE_PCT) / 100.0)
+    return bool(est_mbps and cap_kbps
+                and est_mbps * 1000.0 > cap_kbps * SIZE_CAP_PREDICT_HEADROOM)
 SIZE_CAP_720_MIN_W = 1100     # stored width range that counts as 720p
 SIZE_CAP_720_MAX_W = 1700
 SIZE_CAP_MARGIN = 0.97        # aim this far under the cap
@@ -1766,8 +2015,9 @@ def queue_key(d):
 
 
 def scan_sources(src):
-    # a "failed" folder inside the source tree holds sources set aside
-    # after a failed encode; they are not queued until moved back out.
+    # a "failed", "faulted" or "duplicates_discarded" folder inside the
+    # source tree holds sources set aside (SET_ASIDE_DIRS); they are not
+    # queued until moved back out.
     # Only folders below src count, so --src pointed AT a failed folder
     # still queues what is in it.
     items = []
@@ -1777,7 +2027,8 @@ def scan_sources(src):
                 continue
             if p.suffix.lower() not in VIDEO_EXTS:
                 continue
-            if "failed" in (x.lower() for x in p.relative_to(src).parts[:-1]):
+            if any(x.lower() in SET_ASIDE_DIRS
+                   for x in p.relative_to(src).parts[:-1]):
                 continue
             if p.name.startswith("._"):
                 continue
@@ -1789,6 +2040,99 @@ def scan_sources(src):
         items.append({"path": p, "size": st.st_size, "ctime": st.st_ctime})
     items.sort(key=queue_key)
     return items
+
+
+def stored_picture_height(path):
+    """The first video stream's stored height, from the header only; 0 if
+    it cannot be read."""
+    try:
+        rc, out, err = run([TOOLS["ffprobe"], "-v", "error", "-select_streams",
+                            "v:0", "-show_entries", "stream=height", "-of",
+                            "csv=p=0", str(path)], timeout=120)
+        return int((out or "").strip().split(",")[0] or 0) if rc == 0 else 0
+    except Exception:
+        return 0
+
+
+def av1_copy_video(height, prior=None):
+    """Is an AV1 source's PICTURE copied untouched? (0.301, 0.302)
+
+    Tom, 2026-11-05: "skip whole UNLESS under 1080 lines, then que for
+    upconversion", then (0.302): "av1 sources; please still fix audio,
+    subtitles, pull metadata, rename." So an AV1 source at the standard
+    height or above keeps its picture exactly as it is (stream copied,
+    never re-encoded) and gets everything else any film gets: the audio
+    layout and boosted a1, subtitles, the checks, the TMDB name and tags.
+    Under the standard height it is upconverted like any other file. A
+    journal entry marked force_reencode (a film Tom asked to have
+    re-encoded) is re-encoded. An unreadable height (0) copies.
+    """
+    if (prior or {}).get("force_reencode"):
+        return False
+    if CAP_TO_TARGET and int(height or 0) > TARGET_RES:
+        # the hard ceiling (0.307): taller than the target, so it is
+        # re-encoded down like any other source instead of copied
+        return False
+    return not (0 < int(height or 0) < std_lines())
+
+
+def copy_video_plan(plan, info):
+    """Turn a plan into one whose picture is stream copied (0.302).
+
+    Everything about the picture is cancelled - filters, scaling, colour
+    conversion, the 4K budget, the VMAF gate, the size cap (a copied
+    picture cannot be made smaller without re-encoding it, which is the
+    one thing an AV1 source at full height must not get) - and the frame
+    the file is named after is the stored one. Audio, subtitles and the
+    naming decisions are left as build_plan made them.
+    """
+    plan.update({"video_copy": True, "chain": [], "vf": "",
+                 "upscaled": False, "downscaled": False, "repair": False,
+                 "colorconv": False, "gate": False, "uhd_master": False,
+                 "uhd_repairing": False, "maxrate_kbps": 0,
+                 "needs_dv_strip": False, "dv5": False,
+                 "out_w": int(info.get("w") or 0),
+                 "out_h": int(info.get("h") or 0)})
+    if "av1_video_copied" not in plan["notes"]:
+        plan["notes"].append("av1_video_copied")
+    return plan
+
+
+def order_upscale_last(items, journal, log):
+    """Everything that needs no upconversion first, then what does (0.299).
+
+    Tom, 2026-11-01: "scan the folder for all the content that does not
+    need upconverting and run that content before running anything that
+    needs an up conversion." The direct encodes are hours of finished
+    films; an AI upscale is the better part of a day each, so a run that
+    is stopped early has done the most it could.
+
+    Decided from each file's STORED picture height (a header read): under
+    1080 lines needs upconverting. Each group keeps the largest-first
+    order. Files the journal already counts as done, skipped or failed
+    are not read at all. A film whose bars are baked into a 1080-line
+    frame is caught later, once its crop is measured, and moved to the
+    back then (process_file, "deferred").
+    """
+    direct, upscale = [], []
+    for it in items:
+        prior = journal.get(it["rel"]) or {}
+        if prior.get("status") in ("done", "failed"):
+            it["phase"] = "direct"
+            direct.append(it)
+            continue
+        h = stored_picture_height(it["path"])
+        if prior.get("status") == "skipped_av1" and av1_copy_video(h, prior):
+            it["phase"] = "direct"
+            direct.append(it)
+            continue
+        it["phase"] = "upscale" if 0 < h < std_lines() else "direct"
+        (upscale if it["phase"] == "upscale" else direct).append(it)
+    log.info("queue: %d files, %.1f GB total: %d needing no upconversion "
+             "first, then %d to upconvert (each group largest first)"
+             % (len(items), gb(sum(i["size"] for i in items)), len(direct),
+                len(upscale)))
+    return direct + upscale
 
 
 def assign_out_names(items):
@@ -2785,12 +3129,16 @@ def uhd_target_height(real_h):
     return 2160 if real_h > 2160 else 0
 
 
-def size_cap_bytes(info, src_size=0):
+def size_cap_bytes(info, src_size=0, ai=False):
     """The size the finished file may not exceed.
 
     src_size is the ORIGINAL file's size. After a Dolby Vision strip,
     info describes the picture-only intermediate, which is not the file
     the cap is measured against; info["size"] is only the fallback.
+
+    ai: the file is AI upscaled. Only then may it grow (SIZE_CAP_PCT,
+    SIZE_CAP_PCT_720); anything else is held to its source's size
+    (SIZE_CAP_PCT_DIRECT, 0.301).
 
     Returns:
         tuple: (bytes, pct). (0, 0) when the cap is switched off or the
@@ -2799,6 +3147,11 @@ def size_cap_bytes(info, src_size=0):
     src = float(src_size or info.get("size") or 0)
     if src <= 0:
         return 0, 0
+    if not ai:
+        if SIZE_CAP_PCT_DIRECT < 0:
+            return 0, 0
+        return int(src * (1.0 + SIZE_CAP_PCT_DIRECT / 100.0)), \
+            SIZE_CAP_PCT_DIRECT
     w = int(info.get("w") or 0)
     pct = SIZE_CAP_PCT_720 if SIZE_CAP_720_MIN_W <= w < SIZE_CAP_720_MAX_W \
         else SIZE_CAP_PCT
@@ -2930,26 +3283,36 @@ def size_video_kbps(cap_bytes, other_bytes, dur):
     return int(v), True
 
 
-def plan_size_cap(info, plan, src_path, extra_audio, log, src_size=0):
+def plan_size_cap(info, plan, src_path, extra_audio, log, src_size=0,
+                  ai=False):
     """Work out the file's size cap and picture budget; store it in plan.
 
     plan["size_cap"] = {"cap", "pct", "other", "video_kbps", "fits"}, or
-    {} when the cap is off. Logs one line either way.
+    {} when the cap is off. Logs one line either way. ai: the file is AI
+    upscaled, the only kind allowed to grow (0.301).
+
+    THE CAP MEASURES THE PICTURE ONLY (0.303, Tom, 2026-11-05): "AUDIO
+    does not count towards total size measurement. Only VIDEO. Make sure
+    the total size measurement only counts the video encode compared to
+    origonal file total size measurement, not the audio." So "cap" is a
+    ceiling on the finished file's VIDEO TRACK, measured against the
+    source FILE's whole size, and nothing is set aside for sound,
+    subtitles or fonts ("other" is 0). Until 0.303 the sound was taken
+    out of the picture's share first: a film whose audio ran to 30 pct
+    or more of the file had a picture squeezed by that much.
     """
     src = float(src_size or info.get("size") or 0)
-    cap, pct = size_cap_bytes(info, src)
+    cap, pct = size_cap_bytes(info, src, ai=ai)
     dur = float(info.get("dur") or 0)
     if not cap or dur <= 0:
         plan["size_cap"] = {}
         return plan["size_cap"]
-    other = nonvideo_bytes(info, plan, src_path, extra_audio, src)
-    kbps, fits = size_video_kbps(cap, other, dur)
-    plan["size_cap"] = {"cap": cap, "pct": pct, "other": other, "src": src,
+    kbps, fits = size_video_kbps(cap, 0, dur)
+    plan["size_cap"] = {"cap": cap, "pct": pct, "other": 0, "src": src,
                         "video_kbps": kbps, "fits": fits}
-    log.info("    size cap: %.2f GB source, at most %.2f GB out (+%d pct); "
-             "sound, subtitles and fonts about %.2f GB, so the picture may "
-             "average %d kbps" % (gb(src), gb(cap), pct,
-                                  gb(other), kbps))
+    log.info("    size cap: %.2f GB source file, so the picture may be at "
+             "most %.2f GB (+%d pct), averaging %d kbps; sound and "
+             "subtitles are not counted" % (gb(src), gb(cap), pct, kbps))
     if not fits:
         plan["notes"].append("size_cap_unreachable")
     return plan["size_cap"]
@@ -3001,7 +3364,11 @@ def uhd_budget(info, match_source=True):
     src = float(info.get("size") or 0)
     budget = min(src, cap) if (src and match_source) else cap
     total_mbps = budget * 8 / dur / 1e6
-    return max(0.5, total_mbps - uhd_overhead_mbps(info))
+    # 0.303 (Tom, 2026-11-05: "AUDIO does not count towards total size
+    # measurement. Only VIDEO."): the whole budget is the picture's.
+    # Until 0.303 the kept tracks' bitrate (uhd_overhead_mbps) was taken
+    # off first.
+    return max(0.5, total_mbps)
 
 
 def uhd_overhead_mbps(info):
@@ -3095,6 +3462,166 @@ def uhd_fit_cq(cq, info, an, w, h, notes, repairing=False):
     return cq
 
 
+def uhd_measure_model(known, cq):
+    """Estimated picture Mbps at cq from the samples measured so far.
+
+    Scales from the nearest measured CQ. With two or more measurements
+    the film's own slope between the two nearest is used (held to 3-9
+    steps per halving, so one noisy pair cannot send it anywhere silly);
+    with one, or across a plateau, the reference slope.
+
+    Args:
+        known: {cq: measured Mbps}, at least one entry.
+        cq: the CQ to estimate.
+    """
+    near = sorted(known.items(), key=lambda p: (abs(p[0] - cq), -p[0]))
+    p, m = near[0]
+    s = UHD_CQ_STEPS_PER_HALVING
+    if len(near) >= 2:
+        (c1, m1), (c2, m2) = sorted(near[:2])
+        if c1 != c2 and m1 > m2 > 0:
+            s = max(3.0, min(9.0, (c2 - c1) / math.log2(m1 / m2)))
+    return m * 2.0 ** ((p - cq) / s)
+
+
+def uhd_measure_next(known, floor_cq, target):
+    """The next CQ worth measuring, or None when the answer is settled.
+
+    The search stays between the highest CQ measured over target (plus
+    one) and the lowest measured under it, inside floor_cq..UHD_CQ_CEIL.
+    """
+    fits = [c for c, m in known.items() if m <= target]
+    over = [c for c, m in known.items() if m > target]
+    lo = max([floor_cq] + [c + 1 for c in over])
+    hi = min([UHD_CQ_CEIL] + fits)
+    if lo > hi:
+        return None
+    pick = hi
+    for c in range(lo, hi + 1):
+        if uhd_measure_model(known, c) <= target:
+            pick = c
+            break
+    return None if pick in known else pick
+
+
+def uhd_measure_pick(known, floor_cq, target):
+    """The CQ to encode at, once the measuring is done.
+
+    The best measured CQ that fit. When none did, the best the film's
+    own curve says will fit above the highest one that missed - and if
+    nothing fits at all, the quality floor, which is the soft cap's rule.
+    """
+    fits = [c for c, m in known.items() if m <= target and c >= floor_cq]
+    if fits:
+        return min(fits)
+    over = [c for c, m in known.items() if m > target]
+    lo = max([floor_cq] + [c + 1 for c in over])
+    for c in range(lo, UHD_CQ_CEIL + 1):
+        if uhd_measure_model(known, c) <= target:
+            return c
+    return UHD_CQ_CEIL
+
+
+def uhd_measure_fit(plan, info, budget_mbps, measure, log):
+    """Choose a 4K master's CQ from short sample encodes (0.300).
+
+    Args:
+        plan: build_plan's result; its cq, uhd_cq_start, out_w/out_h and
+            notes are read, notes appended to.
+        info: probe result; duration and frame rate.
+        budget_mbps: the picture's budget - the smaller of the 4K budget
+            and the hard size cap's.
+        measure: callable(cq) -> measured picture Mbps, or 0 on failure.
+
+    Returns:
+        int: the CQ to encode at. The planned CQ, unchanged, whenever a
+        sample fails or there is nothing to decide.
+    """
+    cq0 = int(plan["cq"])
+    floor_cq = int(plan.get("uhd_cq_start", cq0))
+    if budget_mbps <= 0 or floor_cq > UHD_CQ_CEIL:
+        return cq0
+    target = budget_mbps * UHD_MEASURE_AIM
+    known = {}
+    c = cq0
+    while c is not None and len(known) < UHD_MEASURE_PROBES:
+        m = measure(c)
+        if not m or m <= 0:
+            plan["notes"].append("uhd_measure_failed")
+            log.info("    4K budget: a sample encode failed, so the "
+                     "predicted CQ %d stands" % cq0)
+            return cq0
+        known[c] = m
+        c = uhd_measure_next(known, floor_cq, target)
+    cq = uhd_measure_pick(known, floor_cq, target)
+    dur = float(info.get("dur") or 0)
+    fps = float(info.get("fps") or 24.0)
+    pred = uhd_predict_mbps(cq0, plan.get("out_w", 0), plan.get("out_h", 0),
+                            fps)
+    est = known.get(cq) or uhd_measure_model(known, cq)
+    # the size cap's prediction (0.301) reuses this rather than sampling
+    # the film a second time
+    plan["measured_mbps"] = est
+    seen = ", ".join("CQ %d = %.2f Mbps" % (k, known[k])
+                     for k in sorted(known, reverse=True))
+    log.info("    4K budget measured on %d x %d s samples: %s (the "
+             "reference predicted %.2f at CQ %d)"
+             % (UHD_MEASURE_WINDOWS, UHD_MEASURE_SEC, seen, pred, cq0))
+    log.info("    4K budget: encoding at CQ %d, about %.2f GB of picture "
+             "against a %.2f GB budget for it"
+             % (cq, est * 1e6 * dur / 8 / (1024 ** 3),
+                budget_mbps * 1e6 * dur / 8 / (1024 ** 3)))
+    if cq != cq0:
+        plan["notes"].append("uhd_measured_cq_%d_to_%d" % (cq0, cq))
+    else:
+        plan["notes"].append("uhd_measured_cq_%d_kept" % cq)
+    return cq
+
+
+@one_gpu_job
+def uhd_sample_mbps(enc_input, info, plan, cq, work, tag, log):
+    """Average picture Mbps of the film at cq, from short sample encodes.
+
+    UHD_MEASURE_WINDOWS windows of UHD_MEASURE_SEC, spread from 3 to 97
+    per cent of the runtime, each encoded with exactly the command the
+    real encode will use (build_cmd: same filters, encoder, colour and
+    VBV ceiling) with no sound or subtitles. The samples are deleted.
+
+    Returns:
+        float: Mbps, or 0.0 if any window failed.
+    """
+    dur = float(info.get("dur") or 0)
+    n, win = UHD_MEASURE_WINDOWS, UHD_MEASURE_SEC
+    lead = dur * 0.03
+    last = dur * 0.97 - win
+    if n < 1 or last <= lead:
+        return 0.0
+    starts = [lead + (last - lead) * i / max(1, n - 1) for i in range(n)]
+    sample_plan = dict(plan, audio=None, notes=[])
+    total = 0
+    for i, t0 in enumerate(starts):
+        out = Path(work) / ("%s.uhdprobe%d_%d.mkv" % (tag, cq, i))
+        cmd = build_cmd(enc_input, sample_plan, info, cq, out,
+                        encoder=pick_encoder(False), va_only=True)
+        k = next(j for j in range(len(cmd) - 1)
+                 if cmd[j] == "-i" and cmd[j + 1] == str(enc_input))
+        cmd[k:k] = ["-ss", "%.3f" % t0]
+        f = len(cmd) - 1 - cmd[::-1].index("-f")
+        cmd[f:f] = ["-t", "%.3f" % win, "-an", "-sn", "-dn"]
+        rc, _out, err = run(cmd, timeout=900)
+        try:
+            size = out.stat().st_size if rc == 0 else 0
+        except OSError:
+            size = 0
+        cleanup_paths([out])
+        if size <= 0:
+            log.debug("uhd sample %d at cq %d failed rc=%s: %s"
+                      % (i, cq, rc, (err or "")[-300:]))
+            return 0.0
+        total += size
+    return total * 8.0 / (n * win) / 1e6
+
+
 def uhd_repair_filter(an, is_uhd):
     """The deblock strength to use, or None.
 
@@ -3135,11 +3662,7 @@ def detect_animation(rel, info, log):
     ans = None
     if TMDB_API_KEY and META_ENABLE:
         try:
-            import av1_metadata as MD
-            parsed = MD.parse_path(str(rel))
-            meta = MD.tmdb_lookup(TMDB_API_KEY, parsed,
-                                  float(info.get("dur") or 0.0),
-                                  MD.embedded_ids(info), None)
+            meta = tmdb_meta_for(rel, info)
             if meta:
                 gl = meta.get("genres") or []
                 names = [str(g.get("name", "")) for g in gl]
@@ -3162,6 +3685,467 @@ def detect_animation(rel, info, log):
             (False, "not_identified_live_action")
     _ANIM_CACHE[key] = ans
     return ans
+
+
+_TMDB_META_CACHE = {}
+
+
+def tmdb_meta_for(rel, info):
+    """The TMDB record for a SOURCE, before anything is encoded, or None.
+
+    The same lookup the animation check has always made (name, picture
+    length, embedded ids), cached per file so the animation check and the
+    duplicate check ask TMDB once between them. Raises nothing.
+    """
+    key = str(rel)
+    if key in _TMDB_META_CACHE:
+        return _TMDB_META_CACHE[key]
+    meta = None
+    if TMDB_API_KEY and META_ENABLE:
+        try:
+            import av1_metadata as MD
+            ids = MD.embedded_ids(info)
+            for _k, _v in name_override_ids(key).items():
+                # pinned to the file NAME: ahead of any id inside (0.309)
+                ids["pinned" if _k == "tmdb" else _k] = _v
+            meta, _p = MD.lookup_with_fallbacks(
+                TMDB_API_KEY, MD.parse_path(key),
+                float(info.get("dur") or 0.0), ids, None,
+                release_names_for(None, key, info))
+        except Exception as e:
+            log.debug("tmdb lookup failed: %s: %s" % (type(e).__name__, e))
+            meta = None
+    _TMDB_META_CACHE[key] = meta
+    return meta
+
+
+NAME_OVERRIDES_FILE = "av1_name_overrides.json"
+_NAME_OVERRIDES = {}
+
+
+def name_override_ids(rel):
+    """TMDB ids Tom (or Claude, at his request) has pinned to source names.
+
+    av1_name_overrides.json, beside the pipeline: {"overrides": [{"match":
+    "<text in the source file name>", "tmdb": <id>, "why": "..."}]}. For
+    names nothing can read - run together AND carrying no release name
+    inside, like "Guillermodeltorospinocchio20222 160P". An id found here
+    is looked up as an explicit id, and the runtime rule still checks it.
+    Returns {"tmdb": "<id>"} or {}.
+    """
+    if "rules" not in _NAME_OVERRIDES:
+        rules = []
+        try:
+            p = Path(__file__).resolve().parent / NAME_OVERRIDES_FILE
+            if p.is_file():
+                for r in (json.loads(p.read_text(encoding="utf-8"))
+                          .get("overrides") or []):
+                    if r.get("match") and str(r.get("tmdb", "")).isdigit():
+                        rules.append((str(r["match"]).lower(),
+                                      str(r["tmdb"])))
+        except Exception as e:
+            log.warning("    %s unreadable, ignored: %s"
+                        % (NAME_OVERRIDES_FILE, e))
+        _NAME_OVERRIDES["rules"] = rules
+    name = Path(str(rel or "")).name.lower()
+    for match, tmdb in _NAME_OVERRIDES["rules"]:
+        if match in name:
+            return {"tmdb": tmdb}
+    return {}
+
+
+def release_names_for(ctx, rel, info):
+    """Release names a file carries inside it, for the lookup's fallback.
+
+    The container title of the file being named, and - when that file is
+    a finished one and its source can still be found - the source's,
+    because an unidentified encode may have had its title overwritten
+    with its file name (No Time to Die, 11-06).
+    """
+    out = []
+
+    def title_of(tags):
+        t = {str(k).lower(): v for k, v in (tags or {}).items()}
+        return str(t.get("title") or "").strip()
+    t = title_of(info.get("tags"))
+    if t:
+        out.append(t)
+    if ctx is not None:
+        try:
+            src = locate_old_source(ctx, rel)
+            if src is not None:
+                ts = title_of(probe_file(src).get("tags"))
+                if ts and ts not in out:
+                    out.append(ts)
+        except Exception:
+            pass
+    return out
+
+
+def source_quality(info):
+    """How good a source is, as a tuple that compares the right way round.
+
+    (width class, HDR, bit depth, video kbps). Width rather than height,
+    so a scope film stored with its bars and the same film stored without
+    them rank alike: 4 = 4K (3200+ wide), 3 = 1080 (1800+), 2 = 720
+    (1200+), 1 = anything smaller.
+    """
+    w = int(info.get("w") or 0)
+    wc = 4 if w >= 3200 else 3 if w >= 1800 else 2 if w >= 1200 else 1
+    hdr = 0 if str(info.get("hdr") or "sdr") == "sdr" else 1
+    return (wc, hdr, int(info.get("depth") or 8),
+            int(float(info.get("vbr") or 0) / 1000.0))
+
+
+def quality_text(q):
+    if not q:
+        return "unknown"
+    return "%s, %s, %d-bit, %d kbps" % (
+        {4: "4K", 3: "1080", 2: "720"}.get(q[0], "SD"),
+        "HDR" if q[1] else "SDR", q[2], q[3])
+
+
+def done_dir(ctx):
+    """Where finished films' sources are kept (DONE_DIR), or None."""
+    if DONE_DIR:
+        p = Path(DONE_DIR)
+    else:
+        p = Path(ctx["src"]).parent / "temp_EncodedAlready"
+    return p if p.is_dir() else None
+
+
+def locate_old_source(ctx, rel):
+    """The source a finished film was made from, if it can still be found:
+    in the source folder, or in done_dir. None otherwise."""
+    for base in (Path(ctx["src"]), done_dir(ctx)):
+        if base is not None:
+            p = base / rel
+            if p.is_file():
+                return p
+    return None
+
+
+def sidecars_of(path):
+    """The metadata files that travel with a video: same name, .info /
+    .nfo / .srt, and language-tagged .srt (name.eng.srt)."""
+    path = Path(path)
+    out = []
+    for ext in (".info", ".nfo", ".srt", ".jpg"):
+        p = path.with_suffix(ext)
+        if p.is_file():
+            out.append(p)
+    try:
+        for p in path.parent.glob(glob_escape(path.stem) + ".*.srt"):
+            if p.is_file() and p not in out:
+                out.append(p)
+    except Exception:
+        pass
+    return out
+
+
+def glob_escape(s):
+    return re.sub(r"([\[\]*?])", r"[\1]", s)
+
+
+def set_aside(ctx, paths, folder, log, keep_rel=None):
+    """Move files, with their sidecars, into a set-aside folder of the
+    SOURCE folder (SET_ASIDE_DIRS). Never deletes and never overwrites:
+    a name already there gets a numbered twin. Returns the new paths.
+
+    keep_rel: the source's path relative to the source folder, so a
+    source in a subfolder keeps that subfolder under the set-aside one.
+    """
+    base = Path(ctx["src"]) / folder
+    moved = []
+    for p in paths:
+        if not p:
+            continue
+        p = Path(p)
+        if not p.exists():
+            continue
+        for q in [p] + sidecars_of(p):
+            sub = Path(keep_rel).parent if (keep_rel and q.parent ==
+                                            p.parent) else Path(".")
+            tdir = base / sub
+            try:
+                tdir.mkdir(parents=True, exist_ok=True)
+                tgt = tdir / q.name
+                n = 2
+                while tgt.exists():
+                    tgt = tdir / ("%s (%d)%s" % (q.stem, n, q.suffix))
+                    n += 1
+                shutil.move(str(q), str(tgt))
+                moved.append(tgt)
+                log.info("    set aside in %s: %s" % (folder, q.name))
+            except Exception as e:
+                log.warning("    could not move %s into %s: %s"
+                            % (q.name, folder, e))
+    return moved
+
+
+def duplicate_decision(ctx, rel, info, src_path, log):
+    """Is this source a film that is already finished? (0.301)
+
+    Tom, 2026-11-05: "when duplicates encountered, use the highest
+    quality one for the encode, discard the lower quality one."
+
+    A finished film counts as the same film only when all three agree:
+    its journal entry carries this source's TMDB id, its file name
+    carries the TMDB title, and its picture runs within DUP_RUNTIME_TOL
+    of this one. (The id alone is not proof: Spider-Man: Far From Home
+    and Avengers: Endgame were both recorded under one id.)
+
+    Returns None when it is not a duplicate, otherwise a dict:
+      action "discard"  this source is no better than the finished film:
+                        it is moved to duplicates_discarded, not encoded
+      action "replace"  this source is better: it is encoded, and
+                        "replaces" lists the finished films it retires
+      action "review"   a duplicate whose old source cannot be found to
+                        compare: nothing is moved or encoded, and it goes
+                        on the review list for Tom
+    """
+    meta = tmdb_meta_for(rel, info)
+    if not meta or meta.get("_review") or not meta.get("id"):
+        return None
+    import av1_metadata as MD
+    tag = "identified_%s" % meta["id"]
+    want = MD.norm_title(meta.get("title") or meta.get("name") or "")
+    want = want.replace(" ", "")
+    if not want:
+        return None
+    dur = float(info.get("dur") or 0)
+    files = (ctx["journal"].data.get("files") or {})
+    hits = []
+    for k, v in list(files.items()):
+        if k == rel or v.get("status") != "done":
+            continue
+        if tag not in (v.get("notes") or []):
+            continue
+        out = Path(ctx["dst"]) / (v.get("out") or "")
+        if not v.get("out") or not out.is_file():
+            continue
+        if want not in MD.norm_title(out.stem).replace(" ", ""):
+            continue
+        old_src = locate_old_source(ctx, k)
+        q_old, dur_old = None, 0.0
+        if v.get("src_q"):
+            q_old = tuple(v["src_q"])
+            dur_old = float(v.get("src_dur") or 0)
+        elif old_src is not None:
+            try:
+                oi = probe_file(old_src)
+                q_old, dur_old = source_quality(oi), float(oi.get("dur") or 0)
+            except Exception:
+                q_old = None
+        if not dur_old:
+            try:
+                dur_old = probe_video_duration(out)
+            except Exception:
+                dur_old = 0.0
+        if dur and dur_old and abs(dur - dur_old) > \
+                DUP_RUNTIME_TOL * max(dur, dur_old):
+            log.info("    same TMDB id as %s, but %.0f min against %.0f: "
+                     "kept as a different cut" % (out.name, dur / 60.0,
+                                                  dur_old / 60.0))
+            continue
+        hits.append({"rel": k, "out": out, "src": old_src, "q": q_old})
+    if not hits:
+        return None
+    q_new = source_quality(info)
+    name = Path(rel).name
+    unknown = [h for h in hits if h["q"] is None]
+    if unknown:
+        msg = ("%s is the same film as %s, whose source cannot be found "
+               "to compare quality; nothing moved or encoded"
+               % (name, unknown[0]["out"].name))
+        log.warning("    duplicate: " + msg)
+        review(log, rel, "DUPLICATE", msg)
+        ctx["journal"].update(rel, status="duplicate_review",
+                              duplicate_of=unknown[0]["out"].name)
+        return {"action": "review"}
+    best = max(hits, key=lambda h: h["q"])
+    if q_new > best["q"]:
+        log.info("    duplicate: a better source for %s (%s, against %s); "
+                 "encoding it, and the old film is set aside once this "
+                 "one is finished"
+                 % (best["out"].name, quality_text(q_new),
+                    quality_text(best["q"])))
+        return {"action": "replace", "replaces": hits}
+    log.info("    duplicate: %s is already finished from a source at least "
+             "as good (%s, against this one's %s); this source is set aside "
+             "in %s, not encoded"
+             % (best["out"].name, quality_text(best["q"]),
+                quality_text(q_new), DUPLICATES_DIR))
+    review(log, rel, "DUPLICATE", "%s set aside: %s is already finished "
+           "from a better or equal source" % (name, best["out"].name))
+    set_aside(ctx, [src_path], DUPLICATES_DIR, log, keep_rel=rel)
+    ctx["journal"].update(rel, status="duplicate_discarded",
+                          kept=best["out"].name)
+    return {"action": "discard"}
+
+
+# THE LOG OF FINISHED FILMS, AND THE COPY LEFT BEHIND (0.308, Tom,
+# 2026-11-14: "Please keep a log of all films processed and make sure not
+# to duplicate them").
+PROCESSED_LOG = "films_processed.csv"
+# Where a stale copy of a SOURCE found in the destination is set aside,
+# beside the destination folder (never deleted; a delete on a share is
+# permanent). The 10-29 bulk copy left ~300 originals in the destination,
+# and every one of them became a second copy of its film the day the AV1
+# was finished: 26 such pairs on 11-14.
+STALE_COPY_DIR = "_DELETE_replaced_originals"
+RETIRE_STALE_COPY = True
+
+
+def processed_rows(journal_files):
+    """One row per finished film, from the journal (the record of truth)."""
+    rows = []
+    for src, e in (journal_files or {}).items():
+        if e.get("status") != "done" or not e.get("out"):
+            continue
+        out = Path(str(e["out"])).name
+        notes = e.get("notes") or []
+        m = re.match(r"^(?:[A-Za-z0-9]+_[0-9A-Za-z]+-|[A-Za-z0-9]+-)?(.+?)-"
+                     r"\((\d{4})\)-AV1_(\d+)p", out)
+        tmdb = ""
+        for n in notes:
+            mm = re.match(r"^identified_(\d+)$", str(n))
+            if mm:
+                tmdb = mm.group(1)
+        if "av1_video_copied" in notes:
+            how = "picture copied (already AV1)"
+        elif any(str(n).startswith("sr_backend") for n in notes):
+            how = "AI upscaled"
+        elif any(str(n).startswith("upscaled_to") for n in notes):
+            how = "upscaled (lanczos)"
+        elif any(str(n).startswith("downscaled") or
+                 str(n).startswith("uhd_downscaled") for n in notes):
+            how = "brought down"
+        else:
+            how = "encoded"
+        rows.append({
+            "finished": str(e.get("updated") or ""),
+            "title": m.group(1).replace("_", " ") if m else "",
+            "year": m.group(2) if m else "",
+            "tmdb_id": tmdb,
+            "lines": m.group(3) if m else "",
+            "how": how,
+            "output_file": out,
+            "output_gb": "%.2f" % gb(float(e.get("out_bytes") or 0)),
+            "source_file": src,
+            "source_gb": "%.2f" % gb(float(e.get("in_bytes") or 0))})
+    rows.sort(key=lambda r: (r["finished"], r["output_file"]))
+    return rows
+
+
+def write_processed_log(ctx, log):
+    """Rewrite <destination>/films_processed.csv from the journal.
+
+    Rewritten whole each time, so a rename, a re-queue or a film set
+    aside as a duplicate is reflected and the log never drifts from the
+    journal. Never raises.
+    """
+    try:
+        rows = processed_rows(ctx["journal"].data.get("files"))
+        cols = ["finished", "title", "year", "tmdb_id", "lines", "how",
+                "output_file", "output_gb", "source_file", "source_gb"]
+        buf = io.StringIO()
+        w = csv.DictWriter(buf, fieldnames=cols, lineterminator="\r\n")
+        w.writeheader()
+        for r in rows:
+            w.writerow(r)
+        p = Path(ctx["dst"]) / PROCESSED_LOG
+        p.write_text(buf.getvalue(), encoding="utf-8-sig", newline="")
+        return len(rows)
+    except Exception as e:
+        log.debug("processed log not written: %s" % e)
+        return 0
+
+
+def retire_stale_copy(ctx, rel, final, src_size, log):
+    """Set aside a copy of this film's SOURCE left in the destination.
+
+    Only a file with the source's own name AND the source's exact size,
+    and never the finished file itself. Moved with its sidecars to
+    STALE_COPY_DIR beside the destination. Returns the paths moved.
+    """
+    moved = []
+    if not RETIRE_STALE_COPY:
+        return moved
+    try:
+        dst = Path(ctx["dst"])
+        stale = dst / Path(rel).name
+        if (not stale.is_file() or stale.resolve() == Path(final).resolve()
+                or int(src_size or 0) <= 0
+                or stale.stat().st_size != int(src_size)):
+            return moved
+        hold = dst.parent / STALE_COPY_DIR
+        hold.mkdir(parents=True, exist_ok=True)
+        # A finished film that kept its source's name stem (not
+        # identified: Film.mp4 -> Film.mkv) owns Film.info and Film.srt
+        # now, so only the old video itself is taken then.
+        side = [] if stale.stem == Path(final).stem else [
+            s for s in sidecars_of(stale)
+            if Path(s).resolve() != Path(final).resolve()]
+        for q in [stale] + side:
+            tgt = hold / q.name
+            n = 2
+            while tgt.exists():
+                tgt = hold / ("%s (%d)%s" % (q.stem, n, q.suffix))
+                n += 1
+            shutil.move(str(q), str(tgt))
+            moved.append(tgt)
+        log.info("    an old copy of this film's source was in the "
+                 "destination; set aside in %s: %s"
+                 % (STALE_COPY_DIR, stale.name))
+    except Exception as e:
+        log.warning("    could not set the old source copy aside: %s" % e)
+    return moved
+
+
+def retire_replaced(ctx, rel, replaces, log):
+    """A better source has just been finished: set the films it replaces
+    aside (the finished file, its sidecars and its source) in
+    duplicates_discarded, before the new file takes the name."""
+    for h in replaces or []:
+        set_aside(ctx, [h["out"]], DUPLICATES_DIR, log)
+        if h.get("src") is not None:
+            set_aside(ctx, [h["src"]], DUPLICATES_DIR, log)
+        ctx["journal"].update(h["rel"], status="duplicate_replaced",
+                              replaced_by=rel)
+        review(log, rel, "DUPLICATE", "%s replaced %s, which is now in %s"
+               % (Path(rel).name, h["out"].name, DUPLICATES_DIR))
+
+
+def pts_fault(pts):
+    """(frames, frames sharing a timestamp) of a list of picture pts."""
+    n = len(pts)
+    return n, n - len(set(pts))
+
+
+def picture_timestamp_fault(path, log):
+    """The finished picture's timestamps, checked frame by frame (0.301).
+
+    Returns "" when they are sound (or cannot be read - this check never
+    fails a file on its own error), else the plain-words fault. Fewer
+    shared timestamps than the threshold go on the review list instead.
+    """
+    rc, out, err = run([TOOLS["ffprobe"], "-v", "error", "-select_streams",
+                        "v:0", "-show_entries", "packet=pts", "-of",
+                        "csv=p=0", str(path)], timeout=3600)
+    if rc != 0:
+        log.debug("timestamp check unreadable rc=%s" % rc)
+        return ""
+    pts = [int(x) for x in out.split() if x.strip().lstrip("-").isdigit()]
+    n, dup = pts_fault(pts)
+    if n == 0 or dup == 0:
+        return ""
+    if dup > max(TS_FAULT_MIN, n * TS_FAULT_SHARE):
+        return ("%d of %d frames in the finished picture share a timestamp "
+                "with another frame, which plays as judder" % (dup, n))
+    log.warning("    %d of %d frames share a timestamp; under the fault "
+                "threshold, kept" % (dup, n))
+    return ""
 
 
 def analyze(path, info, log):
@@ -3546,6 +4530,9 @@ def build_plan(info, an):
         notes.append("deband_skipped_source_already_10bit")
     upscaled = downscaled = False
     uhd_master = False
+    # the standard picture height: 1080, or 720 / 480 (0.299)
+    std = std_lines()
+    scale_std = scale_to_lines(std)
     # PASS-THROUGH ABOVE 1080 (0.298, Tom, 2026-10-28: "anything above
     # 1080 vertical lines, after any bars or modifications are made, is to
     # be purely pass through; no upscaling"). In the default 4K mode a
@@ -3567,13 +4554,28 @@ def build_plan(info, an):
             if CAS_STRENGTH > 0 and anim:
                 chain.append("cas=strength=%.2f" % CAS_STRENGTH)
                 notes.append("cas_sharpen_%.2f_animation" % CAS_STRENGTH)
-    # the target is 1080 lines of ACTUAL PICTURE. ch is the height after
+    # the target is 1080 lines of ACTUAL PICTURE - or 720 / 480 when
+    # target_res asks for those (0.299). ch is the height after
     # cropping, so letterboxed content is measured on the picture rather
     # than on the frame it was sitting in. width follows the aspect.
-    elif ch < 1080:
-        chain.append(SCALE_1080)
+    elif ch < std and HDR_KEEP_OWN_SIZE             and (info.get("hdr") or "sdr") != "sdr":
+        # AN HDR PICTURE UNDER THE STANDARD HEIGHT KEEPS ITS OWN SIZE
+        # (0.309, Tom, 2026-11-14: "Keep them at their own size"). The AI
+        # upscaler is SDR-only, so these were stretched with lanczos -
+        # more pixels, no more detail - and, not being AI upscaled, held
+        # to their source's size by the no-growth rule: Blade Runner's
+        # 802-line HDR picture became 1080 lines needing 19.2 Mbps and
+        # was given 9.0. Four films of 11-13 came out muddy that way.
+        # Encoded at its own size the same bits go to the pixels the
+        # source really has.
+        notes.append("hdr_kept_at_own_size_%dx%d" % (real_w, ch))
+        if CAS_STRENGTH > 0 and anim:
+            chain.append("cas=strength=%.2f" % CAS_STRENGTH)
+            notes.append("cas_sharpen_%.2f_animation" % CAS_STRENGTH)
+    elif ch < std:
+        chain.append(scale_std)
         upscaled = True
-        notes.append("upscaled_to_1080_lines")
+        notes.append("upscaled_to_%d_lines" % std)
         # Every bit of temporal stabilisation this pipeline has lived in
         # the Real-ESRGAN path - the 50 percent blend and the atadenoise
         # stabiliser after it. Run with --no-sr and a low-resolution
@@ -3600,10 +4602,10 @@ def build_plan(info, an):
         if CAS_STRENGTH > 0 and anim:
             chain.append("cas=strength=%.2f" % CAS_STRENGTH)
             notes.append("cas_sharpen_%.2f_animation" % CAS_STRENGTH)
-    elif ch > 1080:
-        chain.append(SCALE_1080)
+    elif ch > std:
+        chain.append(scale_std)
         downscaled = True
-        notes.append("downscaled_to_1080_lines")
+        notes.append("downscaled_to_%d_lines" % std)
     else:
         # already exactly 1080 lines of picture, so nothing is resampled
         # and no oversampling gain is available. a contrast adaptive
@@ -3679,12 +4681,16 @@ def build_plan(info, an):
     if uhd_master:
         out_h = 2160 if downscaled else ch
     elif upscaled or downscaled:
-        out_h = 1080
+        out_h = std
     else:
         out_h = ch
     out_w = int(round(src_w * float(out_h) / max(1, ch) / 2.0)) * 2
     maxrate_kbps = 0
-    if uhd_master:
+    # the CQ the tier table and its modifiers chose, before the 4K budget
+    # raised it. uhd_measure_fit (0.300) never goes below this.
+    uhd_cq_start = cq
+    # a copied AV1 picture (0.302) is never encoded, so it has no budget
+    if uhd_master and not an.get("video_copy"):
         cq = uhd_fit_cq(cq, info, an, out_w, out_h, notes,
                         repairing=bool(deblock))
         budget_mbps = uhd_budget(info, match_source=not deblock)
@@ -3711,7 +4717,8 @@ def build_plan(info, an):
             "out_space": out_space, "colorconv": colorconv is not None,
             "upscaled": upscaled, "downscaled": downscaled,
             "repair": repair, "gate": gate,
-            "uhd_master": uhd_master,
+            "uhd_master": uhd_master, "uhd_cq_start": uhd_cq_start,
+            "uhd_repairing": bool(uhd_master and deblock),
             "out_w": out_w, "out_h": out_h,
             "maxrate_kbps": maxrate_kbps,
             "audio": audio, "audio_why": why,
@@ -5454,11 +6461,33 @@ def audio_slot_args(info, plan, slots, input_index=0):
                                  or codec in AUDIO_COPY_OK):
             args += ["-c:a:%d" % i, "copy"]
             how = "copy"
-        elif keep:
+        elif keep and lossless:
             if pad:
                 args += ["-filter:a:%d" % i, pad]
             args += ["-c:a:%d" % i, "flac"]
             how = "flac"
+        elif keep:
+            # A LOSSY master that cannot be copied (it needs the pad, or
+            # its codec is awkward) becomes Opus AT THE SOURCE TRACK'S
+            # OWN BITRATE (0.301, Tom, 2026-11-05: "Opus, source
+            # bitrate"). Until 0.301 it became FLAC: decoded lossy 5.1 as
+            # FLAC runs about 2.5 Mbps, four times the AC3 it came from,
+            # and under the size cap that bulk came out of the picture -
+            # Now You See Me 2 kept 2.81 GB of FLAC and a 0.31 GB
+            # picture. Opus at the source's rate is the same size as the
+            # source track and transparent at those rates. A track with no
+            # stated rate gets the usual Opus rate for its channels.
+            # Lossless masters still become FLAC (above).
+            src_kbps = int(float(src.get("bit_rate") or 0) / 1000.0)
+            orate = max(32 * out_ch, min(src_kbps, 256 * out_ch)) \
+                if src_kbps > 0 else rate
+            if pad:
+                flt = (flt + "," if flt else "") + pad
+            if flt:
+                args += ["-filter:a:%d" % i, flt]
+            args += ["-c:a:%d" % i, "libopus", "-b:a:%d" % i, "%dk" % orate,
+                     "-vbr", "on", "-application", "audio"]
+            how = "opus_srcrate"
         elif original and AUDIO_MODE == "aac":
             # audio_mode aac means AAC for the originals (0.298 - until
             # then the fixed layout quietly made them Opus whatever the
@@ -5481,7 +6510,7 @@ def audio_slot_args(info, plan, slots, input_index=0):
             note = "audio%d_%s_master_%s" % (i, sl["lang"], how)
             if note not in plan["notes"]:
                 plan["notes"].append(note)
-        if out_ch > 2 and how == "opus":
+        if out_ch > 2 and how in ("opus", "opus_srcrate"):
             # PER STREAM. Unqualified, ffmpeg applies a private codec
             # option to every stream it fits, so one surround track set
             # channel mapping family 1 on the stereo downmixes as well.
@@ -5668,7 +6697,7 @@ def acquire_subs(ctx, src, info, plan, log, tag):
                 lang = "en"
                 if (eng.get("lang") or "und") in ("und", ""):
                     lang = "auto"
-                got = SB.whisper_srt(TOOLS["ffmpeg"], wav, model, lang,
+                got = whisper_in_gpu_queue(TOOLS["ffmpeg"], wav, model, lang,
                                      out, WHISPER_GPU, WHISPER_QUEUE, log,
                                      vad_model=vad)
                 if got:
@@ -5731,7 +6760,7 @@ def acquire_subs(ctx, src, info, plan, log, tag):
                 if SB.make_asr_wav(TOOLS["ffmpeg"], src, eng_aud["idx"],
                                    filt, wav, log):
                     out = work / ("%s.eng_asr.srt" % tag)
-                    got = SB.whisper_srt(TOOLS["ffmpeg"], wav, model, "en",
+                    got = whisper_in_gpu_queue(TOOLS["ffmpeg"], wav, model, "en",
                                          out, WHISPER_GPU, WHISPER_QUEUE,
                                          log, vad_model=vad)
                     cleanup_paths([wav])
@@ -5763,7 +6792,7 @@ def acquire_subs(ctx, src, info, plan, log, tag):
             if SB.make_asr_wav(TOOLS["ffmpeg"], src, jpn["idx"], filt,
                                wav, log):
                 out = work / ("%s.jpn.srt" % tag)
-                got = SB.whisper_srt(TOOLS["ffmpeg"], wav, model, "ja",
+                got = whisper_in_gpu_queue(TOOLS["ffmpeg"], wav, model, "ja",
                                      out, WHISPER_GPU, WHISPER_QUEUE, log,
                                      vad_model=vad)
                 cleanup_paths([wav])
@@ -5952,7 +6981,7 @@ def verify_audio_language(src, track, work, model, log, seconds=60.0,
             log.debug("language check: could not extract audio: %s"
                       % (err or "")[-200:])
             return "unknown"
-        got = SB.whisper_srt(TOOLS["ffmpeg"], wav, model, "auto", srt,
+        got = whisper_in_gpu_queue(TOOLS["ffmpeg"], wav, model, "auto", srt,
                              WHISPER_GPU, WHISPER_QUEUE, log)
         if not got:
             return "unknown"
@@ -6649,7 +7678,8 @@ def build_cmd(enc_input, plan, info, cq, tmp_out, minimal=False,
     if (not drop_colorconv) and any(c.startswith("libplacebo=")
                                     for c in chain):
         cmd += ["-init_hw_device", "vulkan"]
-    elif CAPS.get("hwaccel_ok") and encoder != "testsw":
+    elif CAPS.get("hwaccel_ok") and encoder != "testsw" \
+            and not plan.get("video_copy"):
         # not combined with the vulkan device, which wants the frames
         # in system memory anyway
         cmd += ["-hwaccel", CAPS["hwaccel_ok"]]
@@ -6689,12 +7719,31 @@ def build_cmd(enc_input, plan, info, cq, tmp_out, minimal=False,
         for e in ext_subs:
             cmd += ["-f", "srt", "-i", str(e["path"])]
     ext_first = nxt
-    cmd += ["-map", "0:%d" % info["vidx"], "-vf", vf,
-            "-fps_mode", "passthrough"]
-    cmd += enc_args(cq, out_space, minimal, encoder,
-                    plan.get("maxrate_kbps", 0),
-                    plan.get("bufsize_kbps", 0),
-                    plan.get("target_kbps", 0))
+    if plan.get("video_copy"):
+        # an AV1 source at full height (0.302): the picture is the
+        # source's own packets, untouched - no filter, no encoder
+        cmd += ["-map", "0:%d" % info["vidx"], "-c:v", "copy"]
+    else:
+        cmd += ["-map", "0:%d" % info["vidx"], "-vf", vf,
+                "-fps_mode", "passthrough"]
+        if KEEP_SOURCE_TIMESTAMPS:
+            # THE ENCODER'S CLOCK IS THE SOURCE'S (0.306). Left alone,
+            # ffmpeg gives the encoder a clock of one tick per frame and
+            # rounds every timestamp to it - "passthrough" or not. A
+            # source whose timestamps sit half a frame off that grid
+            # (21, 63, 104 ms...) then rounds up and down by turns, and 7
+            # frames in every 24 land on a neighbour's timestamp: the
+            # "timestamps" fault that set aside Fanboys, Beetlejuice and
+            # the three Toy Story films. With the filter's own clock the
+            # timestamps go through as they are. MEASURED: those sources
+            # 105-140 shared timestamps in 15-20 s -> 0; ordinary MKV and
+            # MP4 sources byte-for-byte and timestamp-for-timestamp the
+            # same as before.
+            cmd += ["-enc_time_base", "filter"]
+        cmd += enc_args(cq, out_space, minimal, encoder,
+                        plan.get("maxrate_kbps", 0),
+                        plan.get("bufsize_kbps", 0),
+                        plan.get("target_kbps", 0))
     cmd += audio_args(info, plan, extra_audio, audio_in)
     if va_only:
         # subtitles, fonts and chapters are mkvmerge's job in this mode.
@@ -7075,9 +8124,9 @@ def pick_sr_scale(ch, model, want=None, quiet=False):
                            "x" + ", x".join(str(s) for s in avail),
                            best, want))
         return best
-    # otherwise the smallest factor that still clears 1080 lines
+    # otherwise the smallest factor that still clears the target height
     for s in avail:
-        if ch * s >= 1080:
+        if ch * s >= std_lines():
             return s
     return avail[-1]
 
@@ -7231,6 +8280,7 @@ class SrServer:
 # concat, then one mux pulling audio, subs, and chapters off the
 # source. Chunked so scratch space stays small on long runtimes.
 # ---------------------------------------------------------------------
+@one_gpu_job
 def sr_encode(ctx, enc_input, info, an, plan, tmp_out, log, tag,
               extra_audio=None, va_only=False):
     """Upscale with Real-ESRGAN, then encode, in chunks.
@@ -7410,14 +8460,14 @@ def sr_encode(ctx, enc_input, info, an, plan, tmp_out, log, tag,
         sharpen = "cas=strength=%.2f," % CAS_STRENGTH
         plan["notes"].append("sr_cas_sharpen_%.2f_animation" % CAS_STRENGTH)
     # Nothing left to scale when the frames already arrive at the target.
-    if sr_out_wh and png_h == (tgt_h or 1080):
+    if sr_out_wh and png_h == (tgt_h or std_lines()):
         tail = stab + sharpen + "format=" + pix
         plan["notes"].append("sr_single_reduction_%dx%d" % (png_w, png_h))
     else:
         # the sharpen runs AFTER the reduction, on the 1080 picture it is
         # meant to crisp up - on the x4 frame it would cost sixteen times
         # the work and the reduction would undo most of it
-        tail = stab + SCALE_1080 + "," + sharpen + "format=" + pix
+        tail = stab + scale_to_lines(tgt_h or std_lines()) + "," + sharpen             + "format=" + pix
     strength = max(0, min(100, SR_STRENGTH))
     blend = strength < 100
     if blend:
@@ -8522,8 +9572,90 @@ def rc_text(rc):
     return out + ")"
 
 
-def run_encode(cmd, dur, log, label, fps=None):
+# run_encode's return code when the live size watch stopped the encode
+# (0.305): not a failure, a decision; the caller moves to the next size
+# step. NEGATIVE AND LARGE ON PURPOSE (0.306): 0.305 used 123, which
+# ffmpeg itself exits with after repeated interrupt signals ("Received >
+# 3 system signals, hard exiting"), and the caller would have taken that
+# for a size stop. A process never returns this: Windows exit codes are
+# unsigned, and elsewhere a negative code is a signal number under 65.
+RC_SIZE_WATCH = -1001
+
+
+def measure_audio_bps(path, stream_idx, dur):
+    """A sound track's real bitrate, from six 20 s samples; 0 if unreadable.
+
+    For the size watch (0.306). A copied track that states no bitrate was
+    assumed at 192 kbps a channel (lossy) or 640 (lossless) by
+    audio_args_bytes; a 5.1 AAC track really running ~250 kbps was counted
+    as 1152, and the watch read three films' pictures 21-60 pct too small
+    on 11-13. Only packets are read, nothing is decoded.
+    """
+    try:
+        dur = float(dur or 0)
+        cmd = [TOOLS["ffprobe"], "-v", "error", "-select_streams",
+               str(int(stream_idx))]
+        if dur > 240:
+            cmd += ["-read_intervals", ",".join(
+                "%.0f%%+20" % (dur * f)
+                for f in (0.10, 0.25, 0.40, 0.55, 0.70, 0.85))]
+        cmd += ["-show_entries", "packet=codec_type,size,duration_time",
+                "-of", "default=nk=0:nw=1", str(path)]
+        rc, out, err = run(cmd, timeout=180)
+        if rc != 0:
+            return 0.0
+        size = secs = 0.0
+        for line in out.splitlines():
+            k, _, v = line.strip().partition("=")
+            try:
+                if k == "codec_type" and v != "audio":
+                    # not a sound track at that index in this file
+                    return 0.0
+                if k == "size":
+                    size += float(v)
+                elif k == "duration_time":
+                    secs += float(v)
+            except ValueError:
+                pass
+        if size <= 0 or secs < 5.0:
+            return 0.0
+        return size * 8.0 / secs
+    except Exception as e:
+        log.debug("audio rate unreadable: %s" % e)
+        return 0.0
+
+
+def info_with_measured_audio(info, path, log):
+    """A copy of info whose sound tracks all carry a bitrate (0.306).
+
+    Tracks that state none are measured (measure_audio_bps). The original
+    info is not touched: the audio plan reads a missing bitrate as
+    "unknown", and that must not change.
+    """
+    auds = []
+    for a in info.get("audios") or []:
+        a = dict(a)
+        if not float(a.get("bit_rate") or 0) and a.get("idx") is not None:
+            bps = measure_audio_bps(path, a["idx"], info.get("dur"))
+            if bps > 0:
+                a["bit_rate"] = bps
+                log.debug("size watch: audio #%s states no bitrate; "
+                          "measured %.0f kbps" % (a["idx"], bps / 1000.0))
+        auds.append(a)
+    out = dict(info)
+    out["audios"] = auds
+    return out
+
+
+@one_gpu_job
+def run_encode(cmd, dur, log, label, fps=None, size_watch=None):
     """Run one ffmpeg encode, reporting progress and policing hangs.
+
+    size_watch (0.305): {"limit": picture bytes allowed (size_cap_limit),
+    "other_bps": bytes per second of sound}. When the picture's projected
+    size passes the limit for SIZE_WATCH_TICKS reports in a row, the
+    encode is stopped and RC_SIZE_WATCH returned; size_watch then also
+    carries "stopped_at_pct" and "projected".
 
     ffmpeg is invoked with -progress pipe:1, which emits machine
     readable key=value lines on stdout while stderr carries diagnostics.
@@ -8549,7 +9681,8 @@ def run_encode(cmd, dur, log, label, fps=None):
     Returns:
         tuple[int, list[str]]: the process return code and the tail of
         stderr. 125 indicates the process could not be launched at all;
-        124 indicates the watchdog killed it as hung.
+        124 indicates the watchdog killed it as hung; RC_SIZE_WATCH that
+        the size watch stopped it.
     """
     log.debug("enc cmd: %s" % " ".join(str(c) for c in cmd))
     tail = collections.deque(maxlen=240)
@@ -8592,7 +9725,12 @@ def run_encode(cmd, dur, log, label, fps=None):
     # size keep moving in that case, so watch all three and treat any
     # one of them advancing as alive.
     state = {"pos": -1.0, "frame": -1, "size": -1,
-             "at": time.time(), "stalled": False, "nopos": False}
+             "at": time.time(), "stalled": False, "nopos": False,
+             "over": 0, "size_stop": False}
+    watch_limit = int((size_watch or {}).get("limit") or 0) \
+        if SIZE_WATCH else 0
+    watch_other = float((size_watch or {}).get("other_bps") or 0.0)
+    watch_steady = bool((size_watch or {}).get("steady", True))
 
     def where():
         """Describe the last known progress, for the kill message.
@@ -8712,11 +9850,51 @@ def run_encode(cmd, dur, log, label, fps=None):
                     log.debug("    progress %s: %s" % (label,
                                                        " ".join(extra)))
                 ticks += 1
+                if watch_limit and state["size"] > 0:
+                    # where the film is: the output position, or the
+                    # frame count when ffmpeg reports no position
+                    at = state["pos"]
+                    if at <= 0 and state["frame"] > 0 and fps:
+                        try:
+                            at = state["frame"] / float(fps)
+                        except Exception:
+                            at = -1.0
+                    verdict, proj = size_watch_verdict(
+                        state["size"], at, float(dur or 0), watch_other,
+                        watch_limit, steady=watch_steady)
+                    state["over"] = state["over"] + 1 \
+                        if verdict == "over" else 0
+                    if verdict != "early" and ticks % 15 == 0:
+                        log.debug("    size watch %s: picture heading for "
+                                  "%.2f GB against %.2f GB allowed"
+                                  % (label, gb(proj), gb(watch_limit)))
+                    if state["over"] >= SIZE_WATCH_TICKS:
+                        pct_at = 100.0 * at / float(dur) if dur else 0.0
+                        size_watch["stopped_at_pct"] = round(pct_at, 1)
+                        size_watch["projected"] = proj
+                        state["size_stop"] = True
+                        log.info("    size watch: at %.0f pct the picture "
+                                 "is heading for %.2f GB, past the %.2f "
+                                 "GB its cap allows (cap +%d pct "
+                                 "tolerance); stopping this encode now "
+                                 "instead of finishing it"
+                                 % (pct_at, gb(proj), gb(watch_limit),
+                                    SIZE_CAP_TOLERANCE_PCT))
+                        try:
+                            p.kill()
+                        except Exception:
+                            pass
+                        break
                 if ticks % 3 == 0:
                     log_resources(log, "during encode", phase="encode")
     except Exception:
         pass
     p.wait()
+    if state["size_stop"]:
+        th.join(timeout=5)
+        tail.append("SIZE WATCH: stopped at %s pct, the picture heading "
+                    "past its cap" % size_watch.get("stopped_at_pct"))
+        return RC_SIZE_WATCH, list(tail)
     if state["stalled"]:
         tail.append("STALLED: nothing advanced for %d s (last seen %s); "
                     "the encode was killed by the watchdog"
@@ -8830,9 +10008,16 @@ def tag_and_rename(ctx, final, out_rel, rel, info, plan, log):
         runtime_secs = 0.0
     if runtime_secs <= 0:
         runtime_secs = float(info.get("dur") or 0.0)
+    # an id from av1_name_overrides.json is an explicit id: no guessing
+    for _k, _v in name_override_ids(rel).items():
+        # pinned to the file NAME: ahead of any id inside (0.309)
+        ids["pinned" if _k == "tmdb" else _k] = _v
     if TMDB_API_KEY:
-        meta = MD.tmdb_lookup(TMDB_API_KEY, parsed, runtime_secs,
-                              ids, log)
+        # the file name first, then the release names the file and its
+        # source carry inside, then a run-together title (0.304)
+        meta, parsed = MD.lookup_with_fallbacks(
+            TMDB_API_KEY, parsed, runtime_secs, ids, log,
+            release_names_for(ctx, rel, info))
     if meta:
         log.info("    identified: %s (%s) via %s"
                  % (meta.get("title") or meta.get("name"),
@@ -8872,13 +10057,11 @@ def tag_and_rename(ctx, final, out_rel, rel, info, plan, log):
             urls = MD.tmdb_images(TMDB_API_KEY, meta, parsed, log)
             # 24 sampled frames plus a dozen downloaded stills, written
             # and re-read immediately: local scratch, not the share
-            verify = MD.verify_by_frames(TOOLS["ffmpeg"], final, urls,
-                                         info.get("dur"),
-                                         scratch_dir(ctx) / ("%s.ver"
-                                             % hashlib.md5(
-                                                 rel.encode("utf-8")
-                                             ).hexdigest()[:8]),
-                                         log)
+            with GPU_LOCK:      # its decode runs on the card (0.308)
+                verify = MD.verify_by_frames(
+                    TOOLS["ffmpeg"], final, urls, info.get("dur"),
+                    scratch_dir(ctx) / ("%s.ver" % hashlib.md5(
+                        rel.encode("utf-8")).hexdigest()[:8]), log)
             if verify.get("verdict") == "confirmed":
                 plan["notes"].append("visually_confirmed")
             elif verify.get("verdict") == "unverified":
@@ -9000,7 +10183,7 @@ def tag_and_rename(ctx, final, out_rel, rel, info, plan, log):
         return final, out_rel
 
 
-def metadata_pass(ctx, log, limit=0):
+def metadata_pass(ctx, log, limit=0, only=()):
     """Re-run identification, tagging, renaming and the sidecar only.
 
     Operates on files already sitting in the destination, touching no
@@ -9034,6 +10217,11 @@ def metadata_pass(ctx, log, limit=0):
 
     files = [p for p in sorted(dst.rglob("*.mkv"))
              if ".tmp" not in p.parts and "failed" not in p.parts]
+    if only:
+        # --only (0.304): just the files named, e.g. the films a naming
+        # fix was made for, leaving the rest of the library untouched
+        want = [str(x).lower() for x in only if str(x).strip()]
+        files = [p for p in files if any(w in p.name.lower() for w in want)]
     if limit > 0:
         files = files[:limit]
     log.info("metadata pass: %d file(s) in %s" % (len(files), dst))
@@ -9059,6 +10247,10 @@ def metadata_pass(ctx, log, limit=0):
         # so the sidecar must not label it "SOURCE"
         plan = {"out_space": rec.get("space", ""), "cq": rec.get("cq", ""),
                 "vf": rec.get("vf", ""), "notes": list(rec.get("notes") or []),
+                # THE FILE'S OWN HEIGHT (0.308). Without it the name fell
+                # back to 1080: the 11-07 pass named a 1606-line Dune
+                # "AV1_1080p" and a 1596-line No Time to Die the same.
+                "out_h": int(info.get("h") or 0) or 1080,
                 "_info_is_output": True}
         before = path.name
         try:
@@ -9077,6 +10269,15 @@ def metadata_pass(ctx, log, limit=0):
                 journal.update(src_rel, out=newpath.name)
         else:
             stats["unchanged"] += 1
+        # what the pass found (identified_<id>, renamed...) goes into the
+        # journal too, so the log of finished films carries the TMDB id
+        # of a film named by this pass (0.309); each note once
+        if src_rel in (journal.data.get("files") or {}):
+            _seen_n = []
+            for _n in plan["notes"]:
+                if _n not in _seen_n:
+                    _seen_n.append(_n)
+            journal.update(src_rel, notes=_seen_n)
         if "visually_confirmed" in plan["notes"]:
             stats["visually_confirmed"] += 1
     return stats
@@ -9164,7 +10365,8 @@ def finalize(ctx, tmp_out, final, info, plan):
 # holding probe, analysis, plan, every command tried, and stderr tails
 # ---------------------------------------------------------------------
 SUGGEST = {
-    "probe": "Container likely damaged. Remux first: mkvmerge -o fixed.mkv <file>, then queue the fixed copy.",
+    "timestamps": "The finished picture has frames that share a timestamp, which plays as judder. The source and the faulty file are in the source folder's 'faulted' folder; re-acquire the film (or move the source back out to try it again).",
+    "probe":"Container likely damaged. Remux first: mkvmerge -o fixed.mkv <file>, then queue the fixed copy.",
     "dv5": "Dolby Vision profile 5 carries no HDR10 base layer. V0.2 adds a libplacebo path for these. Park the file until then.",
     "dv_tools": "dovi_tool or mkvmerge missing on PATH. Install both, open a new terminal, run again.",
     "dv_strip": "The Dolby Vision strip failed or its result did not verify. The error below says which: a tool error (run the listed dovi_tool command by hand and read its text), a picture whose frame count times the frame rate does not match the master, a master that is not constant frame rate, or a master whose picture starts after its audio.",
@@ -9200,7 +10402,20 @@ def fail_file(ctx, rel, stage, info, an, plan, attempts, extra, partials):
                                    float(extra.get("out_dur") or 0)))
         review(log, rel, "FAILED", "failed at %s%s"
                % (stage, (": " + why[:400]) if why else ""))
-    fdir = ctx["dst"] / "failed"
+    # A MAJOR FAULT (0.301): the media is broken, not the tool. The
+    # source, anything made from it and the report all go to the SOURCE
+    # folder's faulted folder, so it leaves the queue and nothing broken
+    # reaches the library. Tom re-acquires the film; a source moved back
+    # out of faulted is tried again.
+    faulted = stage in FAULT_STAGES and ctx.get("src") is not None
+    if faulted:
+        review(log, rel, "FAULTED", "%s set aside in %s at %s%s"
+               % (Path(rel).name, FAULTED_DIR, stage,
+                  (": " + str((extra or {}).get("error") or "")[:300])
+                  if isinstance(extra, dict) and extra.get("error")
+                  else ""))
+    fdir = (Path(ctx["src"]) / FAULTED_DIR) if faulted \
+        else ctx["dst"] / "failed"
     # Nothing in here may raise. A failure handler that crashes leaves
     # the journal without the failure and the log without its reason -
     # and the case that makes it crash is the one the batch most needs
@@ -9273,16 +10488,25 @@ def fail_file(ctx, rel, stage, info, an, plan, attempts, extra, partials):
         lines.append("")
         lines.append("MOVED PARTIALS: " + "; ".join(moved))
     name = Path(rel).name
-    where = "failed\\%s.diag.log" % name
+    where = "%s\\%s.diag.log" % (fdir.name, name)
     try:
         if not fdir_ok:
-            raise OSError("no failed folder")
+            raise OSError("no %s folder" % fdir.name)
         (fdir / (name + ".diag.log")).write_text("\n".join(lines),
                                                  encoding="utf-8")
     except OSError as e:
         # the trace log is already open, so this cannot fail the same way
         where = "av1_trace.log (could not write %s: %s)" % (where, e)
         log.debug("failure diagnostic for %s:\n%s" % (rel, "\n".join(lines)))
+    if faulted:
+        src_file = Path(ctx["src"]) / rel
+        set_aside(ctx, [src_file], FAULTED_DIR, ctx["log"], keep_rel=rel)
+        ctx["journal"].update(rel, status=FAULTED_DIR, stage=stage)
+        ctx["log"].error("    FAULTED at %s: the source%s and the report "
+                         "are in %s; re-acquire the film"
+                         % (stage, " and what was made from it"
+                            if moved else "", fdir))
+        return
     ctx["journal"].update(rel, status="failed", stage=stage)
     ctx["log"].error("    FAILED at %s, diagnostic: %s" % (stage, where))
 
@@ -9351,15 +10575,58 @@ def process_file(ctx, idx, total, item, prefetch=None):
             fail_file(ctx, rel, "probe", None, None, None, [],
                       {"error": str(e)}, [])
             return "failed"
+        video_copy = False
         if info["vcodec"] == "av1":
-            journal.update(rel, status="skipped_av1")
-            log.info("    already AV1, skipped")
-            return "skipped_av1"
-        if info["hdr"] == "dv5":
+            _prior = journal.get(rel) or {}
+            if av1_copy_video(info.get("h", 0), _prior):
+                video_copy = True
+                log.info("    already AV1 at %d lines: the picture is copied "
+                         "untouched; sound, subtitles, name and tags are "
+                         "done as for any film" % info.get("h", 0))
+            elif CAP_TO_TARGET and int(info.get("h", 0) or 0) > TARGET_RES:
+                log.info("    already AV1, but at %d lines it is taller "
+                         "than the %d-line target and the cap is on: "
+                         "encoded down to it"
+                         % (info.get("h", 0), TARGET_RES))
+            elif _prior.get("force_reencode"):
+                log.info("    already AV1, but marked for re-encoding: "
+                         "encoded again under the current settings")
+            elif HDR_KEEP_OWN_SIZE and (info.get("hdr") or "sdr") != "sdr":
+                # an HDR picture under the standard height keeps its own
+                # size (0.309), so an AV1 one has nothing to be re-encoded
+                # FOR: its picture is copied like a full-height one
+                video_copy = True
+                log.info("    already AV1 and HDR at %d lines: HDR keeps "
+                         "its own size, so the picture is copied untouched"
+                         % info.get("h", 0))
+            else:
+                log.info("    already AV1, but only %d lines: upconverted "
+                         "to %d like any other file"
+                         % (info.get("h", 0), std_lines()))
+        # DUPLICATES (0.301): the same film already finished, from a
+        # source at least as good, means this one is set aside unencoded;
+        # a better one is encoded and retires the old film once it is
+        # finished (retire_replaced, just before the rename).
+        if DUPLICATES_ACTION:
+            try:
+                dup = duplicate_decision(ctx, rel, info, src_path, log)
+            except Exception as e:
+                log.debug("duplicate check failed: %s: %s"
+                          % (type(e).__name__, e))
+                dup = None
+            if dup and dup.get("action") in ("discard", "review"):
+                return "duplicate"
+            replaces = (dup or {}).get("replaces") or []
+        else:
+            replaces = []
+        # a copied picture is never decoded, so Dolby Vision needs no strip
+        # and no profile can stop it
+        if info["hdr"] == "dv5" and not video_copy:
             fail_file(ctx, rel, "dv5", info, None, None, [], {}, [])
             return "failed"
         enc_input = src_path
-        if info["hdr"] == "dv78" and not ctx["analyze_only"]:
+        if info["hdr"] == "dv78" and not ctx["analyze_only"] \
+                and not video_copy:
             if not TOOLS.get("dovi_tool") or not TOOLS.get("mkvmerge"):
                 fail_file(ctx, rel, "dv_tools", info, None, None, [], {}, [])
                 return "failed"
@@ -9398,7 +10665,22 @@ def process_file(ctx, idx, total, item, prefetch=None):
                 cleanup_paths(dv_files)
                 return "failed"
         journal.update(rel, status="analyzing")
-        if pf.get("an") and pf.get("plan"):
+        if video_copy:
+            # nothing is done to the picture, so it is not analysed: no
+            # crop, no deinterlace, no filters. The plan is still built,
+            # for the audio, subtitle and naming decisions it carries,
+            # and then told the picture is copied (copy_video_plan).
+            bpp, q, tier = quality_score(info)
+            an = {"crop": None, "rects": [], "interlaced": False,
+                  "idet": {"tff": 0, "bff": 0, "prog": 0, "und": 0,
+                           "share": 0.0, "fo": None, "note": ""},
+                  "bpp": bpp, "qscore": q, "tier": tier, "windows": 0,
+                  "notes": ["av1_picture_not_analysed"],
+                  "video_copy": True}
+            an["animation"], an["animation_why"] = detect_animation(
+                rel, info, log)
+            plan = copy_video_plan(build_plan(info, an), info)
+        elif pf.get("an") and pf.get("plan"):
             an, plan = pf["an"], pf["plan"]
             log.info("    analysis reused from the background pass")
         else:
@@ -9426,6 +10708,21 @@ def process_file(ctx, idx, total, item, prefetch=None):
             journal.update(rel, status="analyzed")
             cleanup_paths(dv_files)
             return "analyzed"
+        # UPCONVERSIONS LAST (0.299). The queue was ordered from each
+        # file's STORED picture height; a film stored at 1080 lines with
+        # its bars baked in only shows it needs upconverting once the
+        # crop is measured. Such a file goes to the back of the queue
+        # now, before any subtitle or encode work is spent on it, and is
+        # done after everything that needs no upconversion.
+        if plan["upscaled"] and item.get("phase") == "direct" \
+                and not item.get("deferred"):
+            journal.update(rel, status="deferred_upscale")
+            log.info("    needs upconverting after all (%d lines of picture "
+                     "once the bars are off); moved to the back of the "
+                     "queue, after everything that needs no upconversion"
+                     % (an["crop"][1] if an["crop"] else info.get("h", 0)))
+            cleanup_paths(dv_files)
+            return "deferred"
         # Does a track this file will USE stop before the picture? Then
         # it gets exactly that much trailing silence - or, past ten
         # minutes, the source is called damaged here rather than after
@@ -9612,8 +10909,72 @@ def process_file(ctx, idx, total, item, prefetch=None):
         # THE SIZE CAP (0.295): the budget is fixed here, before either
         # path encodes. The upscale path spends it chunk by chunk; the
         # normal path checks the finished file against it below.
-        plan_size_cap(info, plan, src_path, extra_audio, log,
-                      src_size=item["size"])
+        if plan.get("video_copy"):
+            # nothing can be taken out of a copied picture; the finished
+            # size is reported against the source at the end instead
+            plan["size_cap"] = {}
+        else:
+            plan_size_cap(info, plan, src_path, extra_audio, log,
+                          src_size=item["size"], ai=use_sr)
+
+        # 4K MASTERS: MEASURE, DON'T GUESS (0.300). The CQ the budget
+        # chose came from a one-title reference; short sample encodes of
+        # THIS film replace that guess before the real encode starts.
+        # The picture's budget is the 4K budget or the hard cap's,
+        # whichever is smaller.
+        if plan.get("uhd_master") and UHD_MEASURE and not use_sr:
+            budget = uhd_budget(info,
+                                match_source=not plan.get("uhd_repairing"))
+            hard = (plan.get("size_cap") or {}).get("video_kbps") or 0
+            if hard > 0:
+                budget = min(budget, hard / 1000.0)
+            t_m = time.time()
+            new_cq = uhd_measure_fit(
+                plan, info, budget,
+                lambda q: uhd_sample_mbps(enc_input, info, plan, q,
+                                          scratch_dir(ctx), tag, log),
+                log)
+            log.info("    4K budget: measuring took %.1f min"
+                     % ((time.time() - t_m) / 60.0))
+            plan["cq"] = new_cq
+            journal.update(rel, cq=plan["cq"], notes=plan["notes"])
+
+        # THE SIZE CAP, PREDICTED (0.301). A file that is not AI upscaled
+        # may not come out bigger than its source. Short samples at the
+        # planned CQ say whether it would; if so it goes straight to the
+        # size-capped encode instead of a whole CQ encode that is then
+        # thrown away. The finished-file check below stays as the
+        # backstop either way.
+        vbr_first = 0
+        _scp = plan.get("size_cap") or {}
+        if SIZE_CAP_PREDICT and not use_sr and _scp.get("video_kbps"):
+            est = plan.get("measured_mbps") or 0.0
+            if not est:
+                t_m = time.time()
+                est = uhd_sample_mbps(enc_input, info, plan, plan["cq"],
+                                      scratch_dir(ctx), tag, log)
+                if est:
+                    log.info("    size cap: CQ %d samples at %.2f Mbps "
+                             "(%.1f min)" % (plan["cq"], est,
+                                             (time.time() - t_m) / 60.0))
+            if predicted_over_cap(est, _scp["video_kbps"]):
+                vbr_first = int(_scp["video_kbps"])
+                log.info("    size cap: at CQ %d the samples average %.0f "
+                         "kbps, %.0f pct of the %d kbps the cap leaves the "
+                         "picture - past the %.0f pct the samples can be "
+                         "trusted to; encoding straight to the cap"
+                         % (plan["cq"], est * 1000.0,
+                            100.0 * est * 1000.0 / vbr_first, vbr_first,
+                            100.0 * SIZE_CAP_PREDICT_HEADROOM
+                            * (1.0 + SIZE_CAP_TOLERANCE_PCT / 100.0)))
+                plan["notes"].append("size_cap_predicted_over_vbr_first")
+            elif est:
+                log.info("    size cap: at CQ %d the samples average %.0f "
+                         "kbps, %.0f pct of the %d kbps the cap leaves the "
+                         "picture"
+                         % (plan["cq"], est * 1000.0,
+                            100.0 * est * 1000.0 / _scp["video_kbps"],
+                            int(_scp["video_kbps"])))
 
         if use_sr:
             # No prefetch hit to check for any more: the background pass
@@ -9684,8 +11045,12 @@ def process_file(ctx, idx, total, item, prefetch=None):
             #   "cap"  a strict ceiling with a one second buffer, which
             #          cannot overrun - only if "vbr" still missed
             ladder = [(q, None, 0) for q in ladder]
+            if vbr_first:
+                # predicted over the cap: start at the size-capped encode
+                ladder = [(plan["cq"], "vbr", vbr_first)]
             base_mr = plan.get("maxrate_kbps", 0)
             shrinks = 0
+            watch_info = None
             k = 0
             while k < len(ladder):
                 cq_try, smode, hard = ladder[k]
@@ -9704,6 +11069,35 @@ def process_file(ctx, idx, total, item, prefetch=None):
                     plan["maxrate_kbps"] = min(base_mr, hard) \
                         if base_mr else hard
                     plan["bufsize_kbps"] = plan["maxrate_kbps"]
+                # THE LIVE SIZE WATCH (0.305): every capped attempt that
+                # can still overrun (all but the strict ceiling) is
+                # watched, and stopped early when its picture is heading
+                # past the cap plus tolerance. The sound's share of what
+                # ffmpeg writes is estimated from the audio arguments;
+                # if that cannot be worked out the attempt runs unwatched.
+                watch = None
+                _scw = plan.get("size_cap") or {}
+                # Only when ffmpeg writes picture and sound alone (the
+                # mkvmerge assembly): otherwise fonts and subtitles are
+                # written up front and would read as picture (0.306).
+                if SIZE_WATCH and _scw.get("cap") and smode != "cap" \
+                        and use_mm:
+                    try:
+                        _d = max(1.0, float(info["dur"]))
+                        if watch_info is None:
+                            # sound tracks that state no bitrate are
+                            # measured once per file (0.306)
+                            watch_info = info_with_measured_audio(
+                                info, audio_master or enc_input, log)
+                        watch = {"limit": size_cap_limit(_scw),
+                                 "other_bps": audio_args_bytes(
+                                     audio_args(info, plan, extra_audio),
+                                     watch_info, _d) / _d,
+                                 # average-rate encodes hold their course
+                                 "steady": smode == "vbr"}
+                    except Exception as e:
+                        log.debug("size watch off for this attempt: %s" % e)
+                        watch = None
                 variants = [("full", False, False)]
                 if plan["colorconv"]:
                     variants.append(("no_colorconv", True, False))
@@ -9724,9 +11118,14 @@ def process_file(ctx, idx, total, item, prefetch=None):
                     log.debug("encode variant=%s cq=%d" % (label, cq_try))
                     rc, tail = run_encode(cmd, info["dur"], log,
                                           "cq%d/%s" % (cq_try, label),
-                                          fps=info.get("fps"))
+                                          fps=info.get("fps"),
+                                          size_watch=watch)
                     attempts.append({"cq": cq_try, "variant": label, "rc": rc,
                                      "cmd": " ".join(cmd), "tail": tail[-40:]})
+                    if rc == RC_SIZE_WATCH:
+                        # a size decision, not an encoder failure: no
+                        # weaker variant, handled below
+                        break
                     if rc == 0:
                         if dropcc and plan["colorconv"]:
                             plan["notes"].append("colorconv_dropped_at_runtime")
@@ -9755,6 +11154,26 @@ def process_file(ctx, idx, total, item, prefetch=None):
                         [enc_input, src_path])
                     if bad_storage:
                         break
+                if rc == RC_SIZE_WATCH:
+                    # stopped early by the size watch: straight to the
+                    # next size step, as a finished file over the cap
+                    # would have gone (CQ -> average -> strict ceiling)
+                    cleanup_paths([enc_target])
+                    shrinks += 1
+                    new_kbps, _ = size_video_kbps(_scw["cap"], 0,
+                                                  float(info["dur"]))
+                    new_mode = "vbr" if smode is None else "cap"
+                    log.info("    size cap: encoding again with the "
+                             "picture %s %d kbps"
+                             % ("averaging" if new_mode == "vbr"
+                                else "held strictly under", new_kbps))
+                    plan["notes"].append(
+                        "size_watch_stop_%s_at_%.0fpct"
+                        % (smode or "cq", watch.get("stopped_at_pct") or 0))
+                    plan["notes"].append("size_cap_%s_%dkbps"
+                                         % (new_mode, new_kbps))
+                    ladder[k:] = [(cq_try, new_mode, new_kbps)]
+                    continue
                 if rc != 0 and bad_storage:
                     log.error("    storage is not usable, so this is not "
                               "an encoder fault and no weaker variant is "
@@ -9807,17 +11226,23 @@ def process_file(ctx, idx, total, item, prefetch=None):
                     cleanup_paths(dv_files)
                     return "failed"
                 _sc = plan.get("size_cap") or {}
-                _tot = tmp_out.stat().st_size if tmp_out.exists() else 0
-                if _sc and _tot > _sc["cap"]:
+                # the PICTURE track against the cap; sound and subtitles
+                # are not counted (0.303). Unreadable = not over.
+                _tot = video_track_bytes(tmp_out) \
+                    if (_sc and tmp_out.exists()) else 0
+                if _sc and _sc["cap"] < _tot <= size_cap_limit(_sc):
+                    # past the cap but inside the tolerance (0.305): kept
+                    log.info("    size cap: the picture's %.2f GB is %.0f "
+                             "pct of the source file, over the +%d pct cap "
+                             "but inside its %d pct tolerance; kept"
+                             % (gb(_tot), 100.0 * _tot / max(1, _sc["src"]),
+                                _sc["pct"], SIZE_CAP_TOLERANCE_PCT))
+                    plan["notes"].append("size_cap_within_tolerance")
+                if _sc and _tot > size_cap_limit(_sc):
                     if shrinks < 2:
                         shrinks += 1
-                        # the budget from what this file ACTUALLY holds
-                        # besides the picture, not the estimate
-                        _vb = video_track_bytes(tmp_out)
-                        _other = (_tot - _vb) if 0 < _vb < _tot \
-                            else _sc["other"]
                         new_kbps, _ = size_video_kbps(
-                            _sc["cap"], _other, float(info["dur"]))
+                            _sc["cap"], 0, float(info["dur"]))
                         if smode is None:
                             new_mode = "vbr"
                         else:
@@ -9826,12 +11251,13 @@ def process_file(ctx, idx, total, item, prefetch=None):
                             # budget, which a one second buffer cannot
                             # let it pass
                             new_mode = "cap"
-                        log.info("    size cap: %.2f GB is %.0f pct of the "
-                                 "source, over the +%d pct cap; encoding "
+                        log.info("    size cap: the picture's %.2f GB is %.0f "
+                                 "pct of the source file, over the +%d pct "
+                                 "cap and its %d pct tolerance; encoding "
                                  "again with the picture %s %d kbps"
                                  % (gb(_tot), 100.0 * _tot
                                     / max(1, _sc["src"]),
-                                    _sc["pct"],
+                                    _sc["pct"], SIZE_CAP_TOLERANCE_PCT,
                                     "averaging" if new_mode == "vbr"
                                     else "held strictly under", new_kbps))
                         plan["notes"].append("size_cap_%s_%dkbps"
@@ -9879,6 +11305,19 @@ def process_file(ctx, idx, total, item, prefetch=None):
                       [tmp_out])
             cleanup_paths(dv_files)
             return "failed"
+        # THE PICTURE'S TIMESTAMPS, frame by frame (0.301). Fanboys came
+        # out of 0.300 with 37,628 of its 129,010 frames sharing a
+        # timestamp: the right frame count, the right length, every check
+        # passed, and it judders. A finished file like that is a major
+        # fault: it goes to the faulted folder with its source, never to
+        # the library.
+        ts_bad = picture_timestamp_fault(tmp_out, log)
+        if ts_bad:
+            log.error("    " + ts_bad)
+            fail_file(ctx, rel, "timestamps", info, an, plan, attempts,
+                      {"error": ts_bad}, [tmp_out])
+            cleanup_paths(dv_files)
+            return "faulted"
         journal.update(rel, status="finalizing", cq=used_cq)
         how = finalize(ctx, tmp_out, final, info, plan)
         # Conform the audio to the master's timeline.
@@ -9960,6 +11399,15 @@ def process_file(ctx, idx, total, item, prefetch=None):
                             % (type(e).__name__, e))
                 log.debug("conform traceback:\n%s"
                           % traceback.format_exc())
+        # A better source for a film that was already finished: the old
+        # film is set aside now that this one has passed every check, and
+        # before the rename, so this one takes the name (0.301).
+        if replaces:
+            try:
+                retire_replaced(ctx, rel, replaces, log)
+            except Exception as e:
+                log.warning("    could not set the replaced film aside: %s"
+                            % e)
         # identify, rename, and tag. every step here is best effort: a
         # metadata failure must never cost a file that took hours.
         if META_ENABLE:
@@ -9983,17 +11431,27 @@ def process_file(ctx, idx, total, item, prefetch=None):
         # in plain words rather than passing quietly.
         _sc = plan.get("size_cap") or {}
         if _sc:
-            _pct = 100.0 * out_size / max(1, _sc["src"])
-            log.info("    size: %.2f GB, %.0f pct of the source (cap +%d pct)"
-                     % (gb(out_size), _pct, _sc["pct"]))
-            if out_size > _sc["cap"]:
+            # the PICTURE against the source file (0.303): sound and
+            # subtitles are reported, not counted
+            _vb = video_track_bytes(final)
+            _pct = 100.0 * _vb / max(1, _sc["src"])
+            log.info("    size: picture %.2f GB, %.0f pct of the %.2f GB "
+                     "source file (cap +%d pct); whole file %.2f GB"
+                     % (gb(_vb), _pct, gb(_sc["src"]), _sc["pct"],
+                        gb(out_size)))
+            # over only past the cap's tolerance (0.305)
+            if _vb > size_cap_limit(_sc):
                 plan["notes"].append("size_over_cap_%.0fpct" % _pct)
-                review(log, rel, "SIZE", "%s came out at %.0f pct of the "
-                       "source, over the +%d pct cap%s."
+                review(log, rel, "SIZE", "%s: its picture came out at %.0f "
+                       "pct of the source file, over the +%d pct cap and "
+                       "its %d pct tolerance."
                        % (Path(rel).name, _pct, _sc["pct"],
-                          "" if _sc.get("fits", True) else
-                          "; its sound and subtitles alone leave the "
-                          "picture less than the minimum"))
+                          SIZE_CAP_TOLERANCE_PCT))
+        if plan.get("video_copy"):
+            # a copied picture is the source's own, so it cannot be over
+            log.info("    size: %.2f GB, %.0f pct of the source (picture "
+                     "copied untouched)"
+                     % (gb(out_size), 100.0 * out_size / max(1, item["size"])))
         log.debug("ENCODE_DONE file=%s cq=%s time=%.0fs in=%.3fG out=%.3fG"
                   % (rel, used_cq, time.time() - t0,
                      item["size"] / 1073741824.0,
@@ -10001,7 +11459,14 @@ def process_file(ctx, idx, total, item, prefetch=None):
         journal.update(rel, status="done", out=out_rel.as_posix(),
                        cq=used_cq, vmaf=vmaf_low, out_bytes=out_size,
                        sync=sync_note, how=how, notes=plan["notes"],
-                       elapsed=round(time.time() - t0, 1))
+                       elapsed=round(time.time() - t0, 1),
+                       # what the duplicate check compares against later
+                       src_q=list(source_quality(info)),
+                       src_dur=float(info.get("dur") or 0))
+        # the unconverted copy of this source that an old bulk copy left in
+        # the destination, and the log of finished films (0.308)
+        retire_stale_copy(ctx, rel, final, item.get("size"), log)
+        write_processed_log(ctx, log)
         cleanup_paths(dv_files + [scratch_dir(ctx) / "_subs_off.srt",
                                   ctx["tmp"] / "_subs_off.srt"]
                       + [e["path"] for e in (ext_subs or [])])
@@ -10145,6 +11610,11 @@ def main(argv=None):
                     help="re-identify, tag, rename and write .info files "
                          "for what is already in the destination; no "
                          "video is touched")
+    ap.add_argument("--only", action="append", default=[],
+                    metavar="TEXT",
+                    help="with --metadata-only: only the finished files "
+                         "whose name contains TEXT (repeatable). Without "
+                         "it the pass reads every .mkv in the destination")
     ap.add_argument("--selftest", action="store_true",
                     help="internal checks, no media or gpu needed")
     ap.add_argument("--keep-tmp", action="store_true",
@@ -10158,11 +11628,16 @@ def main(argv=None):
                     help="realesrgan model for upscales")
     ap.add_argument("--no-sr", action="store_true",
                     help="skip realesrgan, upscale through lanczos")
-    ap.add_argument("--target-res", default=None, choices=("1080", "2160"),
-                    help="lines of actual picture to target (default 1080). "
-                         "2160 only produces a 4K master when the source is "
-                         "already close to 4K; everything else falls back to "
-                         "1080, and the AI upscaler never targets above 1080")
+    ap.add_argument("--cap-res", action="store_true",
+                    help="make the target a hard ceiling: an AV1 source "
+                         "taller than it is re-encoded down instead of "
+                         "having its picture copied (config cap_to_target)")
+    ap.add_argument("--target-res", default=None,
+                    choices=("480", "720", "1080", "2160"),
+                    help="lines of actual picture to target (default 2160): "
+                         "2160 passes anything over 1080 lines through and "
+                         "finishes the rest at 1080; 1080, 720 or 480 "
+                         "finish every file at that height")
     # REMOVED in 0.293: SDR is never converted to HDR. The flag is still
     # accepted, so an old shortcut or script starts instead of failing,
     # but it does nothing except say so in the log.
@@ -10386,6 +11861,9 @@ def main(argv=None):
             CQ_OFFSET = max(-8, min(8, int(cfg["cq_offset"])))
         except ValueError:
             print("config cq_offset is not a number, using 0")
+    global UPSCALE_LAST
+    if cfg.get("upscale_last") is not None:
+        UPSCALE_LAST = truthy(cfg["upscale_last"])
     global ANIM_CQ_OFFSET
     if cfg.get("anim_cq_offset") is not None:
         try:
@@ -10409,7 +11887,10 @@ def main(argv=None):
                               # the size cap; 0 switches it off
                               ("size_cap_pct", "SIZE_CAP_PCT", 0, 1000),
                               ("size_cap_pct_720", "SIZE_CAP_PCT_720",
-                               0, 1000)):
+                               0, 1000),
+                              # 0.301: not AI upscaled; -1 switches it off
+                              ("size_cap_pct_direct", "SIZE_CAP_PCT_DIRECT",
+                               -1, 1000)):
         if cfg.get(key) is not None:
             try:
                 globals()[name] = max(lo, min(hi, int(cfg[key])))
@@ -10422,13 +11903,18 @@ def main(argv=None):
     # no_sr (and the old sdr_to_hdr) got after bug 22.
     if cfg.get("target_res") is not None:
         v = re.sub(r"[^0-9]", "", str(cfg["target_res"]))
-        if v in ("1080", "2160"):
+        if v in ("480", "720", "1080", "2160"):
             TARGET_RES = int(v)
         elif v:
-            print("config target_res must be 1080 or 2160, using %d"
-                  % TARGET_RES)
+            print("config target_res must be 480, 720, 1080 or 2160, "
+                  "using %d" % TARGET_RES)
     if a.target_res:
         TARGET_RES = int(a.target_res)
+    global CAP_TO_TARGET
+    if cfg.get("cap_to_target") is not None:
+        CAP_TO_TARGET = truthy(cfg["cap_to_target"])
+    if a.cap_res:
+        CAP_TO_TARGET = True
     for key, name, lo, hi in (
             ("uhd_min_width", "UHD_MIN_WIDTH", 1280, 8192),
             ("uhd_min_pixels", "UHD_MIN_PIXELS", 1000000, 40000000),
@@ -10448,6 +11934,39 @@ def main(argv=None):
                 globals()[name] = max(lo, min(hi, float(cfg[key])))
             except ValueError:
                 print("config %s is not a number, leaving it" % key)
+    global UHD_MEASURE, DUPLICATES_ACTION, DONE_DIR
+    if cfg.get("uhd_measure") is not None:
+        UHD_MEASURE = truthy(cfg["uhd_measure"])
+    if cfg.get("duplicates") is not None:
+        DUPLICATES_ACTION = truthy(cfg["duplicates"])
+    global SIZE_CAP_PREDICT, SIZE_CAP_PREDICT_HEADROOM
+    if cfg.get("size_cap_predict") is not None:
+        SIZE_CAP_PREDICT = truthy(cfg["size_cap_predict"])
+    if cfg.get("size_cap_predict_headroom") is not None:
+        try:
+            SIZE_CAP_PREDICT_HEADROOM = max(0.3, min(1.0, float(
+                cfg["size_cap_predict_headroom"])))
+        except ValueError:
+            print("config size_cap_predict_headroom is not a number, "
+                  "leaving it")
+    global SIZE_CAP_TOLERANCE_PCT, SIZE_WATCH
+    if cfg.get("size_cap_tolerance_pct") is not None:
+        try:
+            SIZE_CAP_TOLERANCE_PCT = max(0, min(50, int(
+                cfg["size_cap_tolerance_pct"])))
+        except ValueError:
+            print("config size_cap_tolerance_pct is not a number, "
+                  "leaving it")
+    if cfg.get("size_watch") is not None:
+        SIZE_WATCH = truthy(cfg["size_watch"])
+    global HDR_KEEP_OWN_SIZE
+    if cfg.get("hdr_keep_own_size") is not None:
+        HDR_KEEP_OWN_SIZE = truthy(cfg["hdr_keep_own_size"])
+    global KEEP_SOURCE_TIMESTAMPS
+    if cfg.get("keep_source_timestamps") is not None:
+        KEEP_SOURCE_TIMESTAMPS = truthy(cfg["keep_source_timestamps"])
+    if cfg.get("done_dir") is not None:
+        DONE_DIR = str(cfg["done_dir"]).strip()
     if cfg.get("artifact_repair") is not None:
         v = str(cfg["artifact_repair"]).strip().lower()
         if v in ("auto", "off", "weak", "strong"):
@@ -10797,8 +12316,11 @@ def main(argv=None):
                  "extension in the name" % clashes)
     if a.limit > 0:
         items = items[:a.limit]
-    log.info("queue: %d files, %.1f GB total, largest first"
-             % (len(items), gb(sum(i["size"] for i in items))))
+    if UPSCALE_LAST and not a.analyze_only and not a.metadata_only:
+        items = order_upscale_last(items, journal, log)
+    else:
+        log.info("queue: %d files, %.1f GB total, largest first"
+                 % (len(items), gb(sum(i["size"] for i in items))))
     sr_note = "Real-ESRGAN active" if TOOLS["realesrgan"] else "Real-ESRGAN missing (lanczos fallback)"
     if a.no_sr:
         sr_note = "Real-ESRGAN off (--no-sr)"
@@ -10840,7 +12362,8 @@ def main(argv=None):
         # touches no video at all: identification, tags, name and the
         # sidecar only, applied to whatever is already in the
         # destination. the queue above is irrelevant to it.
-        stats = metadata_pass(ctx, log, limit=a.limit)
+        stats = metadata_pass(ctx, log, limit=a.limit, only=a.only)
+        write_processed_log(ctx, log)
         log.info("metadata pass complete: %s" % dict(stats))
         return 0
     stats = collections.Counter()
@@ -10904,10 +12427,22 @@ def main(argv=None):
                         log.info("[%d/%d] %s  force flag set, re-queued"
                                  % (i, len(items), rel))
                 if st == "skipped_av1":
-                    log.info("[%d/%d] %s  already AV1, skipped earlier"
-                             % (i, len(items), rel))
-                    stats["skipped_av1"] += 1
-                    continue
+                    # skipped whole by a version before 0.302. AV1 sources
+                    # now get their sound, subtitles, name and tags (the
+                    # picture copied) or, under the standard height, an
+                    # upconversion - so it is done now (av1_copy_video)
+                    log.info("[%d/%d] %s  AV1, skipped by an older version: "
+                             "%s now" % (i, len(items), rel,
+                                         "finished with its picture copied"
+                                         if av1_copy_video(
+                                             stored_picture_height(
+                                                 item["path"]), prior)
+                                         else "upconverted"))
+                if st in (FAULTED_DIR, "duplicate_discarded"):
+                    # it is in the queue again, so it was moved back out
+                    # of its set-aside folder on purpose: try it again
+                    log.info("[%d/%d] %s  back from %s, trying it again"
+                             % (i, len(items), rel, st))
                 if st == "failed":
                     log.info("[%d/%d] %s  failed earlier; delete its "
                              "journal entry to retry" % (i, len(items), rel))
@@ -10928,6 +12463,11 @@ def main(argv=None):
                 outcome = process_file(ctx, i, len(items), item,
                                        prefetch=prefetch_cache)
                 stats[outcome] += 1
+                if outcome == "deferred":
+                    # upconversions last: it runs again at the back
+                    item["deferred"] = True
+                    item["phase"] = "upscale"
+                    items.append(item)
             except KeyboardInterrupt:
                 raise
             except BaseException as e:
@@ -10983,6 +12523,7 @@ def main(argv=None):
         # Completed, stopped or interrupted, the working files go. The
         # atexit hook covers the paths that never reach this line.
         close_scratch_session(log)
+    write_processed_log(ctx, log)
     log.info("run complete: %s" % dict(stats))
     if a.analyze_only:
         log.info("analysis report: %s" % ctx["report"])
@@ -11041,13 +12582,13 @@ def selftest():
         globals()["SR_ENGINE"], globals()["SR_CHANNELS_LAST"] = _eng_save
     # 0.295: the size cap. +50 pct, +100 pct for 720p sources by width.
     t("size cap: an SD source may grow 50 pct",
-      size_cap_bytes({"size": 1000, "w": 720, "h": 480}) == (1500, 50))
+      size_cap_bytes({"size": 1000, "w": 720, "h": 480}, ai=True) == (1500, 50))
     t("size cap: a 720p source may grow 100 pct",
-      size_cap_bytes({"size": 1000, "w": 1280, "h": 720}) == (2000, 100))
+      size_cap_bytes({"size": 1000, "w": 1280, "h": 720}, ai=True) == (2000, 100))
     t("size cap: a letterboxed 720p source still counts as 720p",
-      size_cap_bytes({"size": 1000, "w": 1280, "h": 528}) == (2000, 100))
+      size_cap_bytes({"size": 1000, "w": 1280, "h": 528}, ai=True) == (2000, 100))
     t("size cap: a 1080p source gets 50 pct",
-      size_cap_bytes({"size": 1000, "w": 1920, "h": 800}) == (1500, 50))
+      size_cap_bytes({"size": 1000, "w": 1920, "h": 800}, ai=True) == (1500, 50))
     t("size cap: unknown source size means no cap",
       size_cap_bytes({"size": 0, "w": 720}) == (0, 0))
     t("size cap: the picture gets what is left under the cap",
@@ -11079,7 +12620,7 @@ def selftest():
       "-crf" in _ea and _ea[_ea.index("-maxrate") + 1] == "1000k"
       and _ea[_ea.index("-bufsize") + 1] == "1000k")
     t("size cap: the cap is measured against the ORIGINAL file",
-      size_cap_bytes({"size": 100, "w": 1920}, 1000) == (1500, 50))
+      size_cap_bytes({"size": 100, "w": 1920}, 1000, ai=True) == (1500, 50))
     _pn = {"notes": []}
     for _ in range(3):
         audio_slots({"audios": [{"idx": 1, "lang": "", "ch": 2,
@@ -11147,7 +12688,37 @@ def selftest():
     _src = _insp.getsource(sr_encode)
     t("sharpen: the AI upscale sharpens animation only, after the reduction",
       'plan.get("animation")' in _src
-      and 'SCALE_1080 + "," + sharpen' in _src)
+      and 'scale_to_lines(tgt_h or std_lines()) + "," + sharpen' in _src)
+    # 0.299: 720p and 480p targets
+    _tr0 = TARGET_RES
+    _cs7 = dict(CAPS)
+    try:
+        for _k in ("libvmaf", "libplacebo", "zscale"):
+            CAPS.setdefault(_k, False)
+        _b7 = {"w": 1920, "h": 1080, "depth": 8, "hdr": "sdr", "prim": "bt709",
+               "space": "bt709", "trc": "bt709", "range": "tv", "fps": 23.976,
+               "audios": [], "subs": [], "dur": 100.0, "size": 10 ** 9}
+        _a7 = {"crop": None, "interlaced": False, "tier": "high", "notes": [],
+               "animation": False}
+        for _tr, _src_h, _want_h, _up, _down in (
+                (720, 1080, 720, False, True), (720, 480, 720, True, False),
+                (480, 1080, 480, False, True), (480, 360, 480, True, False),
+                (720, 2160, 720, False, True)):
+            globals()["TARGET_RES"] = _tr
+            _p7 = build_plan(dict(_b7, w=int(_src_h * 16 / 9) // 2 * 2,
+                                  h=_src_h), _a7)
+            t("target %dp: a %d-line source finishes at %d lines"
+              % (_tr, _src_h, _want_h),
+              _p7["out_h"] == _want_h and _p7["upscaled"] == _up
+              and _p7["downscaled"] == _down and not _p7["uhd_master"]
+              and ("scale=-2:%d:" % _want_h) in _p7["vf"])
+        globals()["TARGET_RES"] = 720
+        t("target 720p: the AI upscaler aims at 720 lines",
+          std_lines() == 720 and pick_sr_scale(240, "realesr-animevideov3") == 3)
+    finally:
+        globals()["TARGET_RES"] = _tr0
+        CAPS.clear()
+        CAPS.update(_cs7)
     # 0.296: the GPU encodes everything it can
     _enc_save = dict(CAPS)
     try:
@@ -11268,6 +12839,33 @@ def selftest():
     items.sort(key=queue_key)
     t("queue sorts largest first", items[0]["path"].name == "a.mkv")
     t("queue tiebreak on container", items[1]["path"].name == "c.avi")
+    # 0.299: everything that needs no upconversion first
+    _sph = globals()["stored_picture_height"]
+    try:
+        _hts = {"4k.mkv": 2160, "dvd.avi": 480, "hd.mkv": 1080,
+                "scope.mp4": 800, "done.mkv": 480}
+        globals()["stored_picture_height"] = lambda p: _hts[Path(p).name]
+
+        class _J:
+            def get(self, rel):
+                return {"status": "done"} if rel == "done.mkv" else None
+        _q = [{"path": Path(n), "rel": n, "size": s} for n, s in
+              (("dvd.avi", 900), ("4k.mkv", 800), ("scope.mp4", 700),
+               ("done.mkv", 650), ("hd.mkv", 600))]
+        _o = order_upscale_last(_q, _J(), log)
+        t("run order: no-upconversion files first, upconversions after, "
+          "each largest first",
+          [x["rel"] for x in _o] == ["4k.mkv", "done.mkv", "hd.mkv",
+                                     "dvd.avi", "scope.mp4"]
+          and [x["phase"] for x in _o][-2:] == ["upscale", "upscale"])
+    finally:
+        globals()["stored_picture_height"] = _sph
+    _pf = _insp.getsource(process_file)
+    t("run order: a file found to need upconverting after its crop goes "
+      "to the back before any work is spent",
+      'return "deferred"' in _pf
+      and _pf.index('return "deferred"') < _pf.index("plan_tail_pad(")
+      and "items.append(item)" in _insp.getsource(main))
     z = build_zscale({"h": 480, "space": "", "prim": "", "trc": "",
                       "range": ""})
     zget = lambda k: z.split(k + "=")[1].split(":")[0]
@@ -11348,6 +12946,110 @@ def selftest():
         t("sharpen: animation gets exactly one cas on every path except a "
           "downscale, live action none",
           all(c == (0 if (not a or down) else 1) for a, c, down in _cnt))
+        # MEASURED 4K BUDGET (0.300). Stand-in films whose true rate
+        # halves every 5.5 CQ steps; no encoder runs.
+        class _NL:
+            def info(self, *a): pass
+            debug = warning = info
+
+        def _film(at32):
+            seen = []
+
+            def m(q):
+                seen.append(q)
+                return at32 * 2.0 ** ((32 - q) / 5.5)
+            return m, seen
+
+        def _mplan(cq, start):
+            return {"cq": cq, "uhd_cq_start": start, "notes": [],
+                    "out_w": 3832, "out_h": 1600}
+        _fi = {"dur": 8700.0, "fps": 23.976}
+        # Spider-Man, 11-03: 3.1 Mbps at CQ 32, a 6.87 Mbps budget
+        _m, _seen = _film(3.1)
+        _mp = _mplan(32, 19)
+        _q = uhd_measure_fit(_mp, _fi, 6.87, _m, _NL())
+        _tg = 6.87 * UHD_MEASURE_AIM
+        t("uhd measure: a clean source that fits gets its quality back "
+          "(CQ %d, was 32)" % _q,
+          19 <= _q <= 29 and _m(_q) <= _tg
+          and "uhd_measured_cq_32_to_%d" % _q in _mp["notes"])
+        t("uhd measure: no more than UHD_MEASURE_PROBES sample encodes",
+          len(_seen) - 1 <= UHD_MEASURE_PROBES)
+        # Akira-like: well over even at the floor - one sample, floor held
+        _m, _seen = _film(6.0)
+        _q = uhd_measure_fit(_mplan(32, 21), _fi, 3.81, _m, _NL())
+        t("uhd measure: a source over budget at the floor stays at the "
+          "floor after one sample", _q == UHD_CQ_CEIL and len(_seen) == 1)
+        # a source that is tiny at every CQ goes no lower than the tier
+        _m, _seen = _film(0.05)
+        _q = uhd_measure_fit(_mplan(32, 19), _fi, 6.87, _m, _NL())
+        t("uhd measure: never below the tier table's own CQ", _q == 19)
+        # the reference guessed too LOW: planned 26 measures over budget
+        _m, _seen = _film(5.0)
+        _q = uhd_measure_fit(_mplan(26, 20), _fi, 6.87, _m, _NL())
+        t("uhd measure: an under-prediction is corrected upward, not past "
+          "the floor (CQ %d)" % _q,
+          26 < _q <= UHD_CQ_CEIL and (_m(_q) <= _tg or _q == UHD_CQ_CEIL))
+        # a failed sample changes nothing
+        _mp = _mplan(32, 19)
+        _q = uhd_measure_fit(_mp, _fi, 6.87, lambda q: 0.0, _NL())
+        t("uhd measure: a failed sample keeps the planned CQ",
+          _q == 32 and "uhd_measure_failed" in _mp["notes"])
+        t("uhd measure: no budget, no measuring",
+          uhd_measure_fit(_mplan(30, 19), _fi, 0.0,
+                          lambda q: 1 / 0, _NL()) == 30)
+        # the sample command: the film's own encode, seeked and cut short,
+        # picture only. run() is replaced; nothing is executed.
+        _sp = build_plan(dict(_pi, vidx=0, vcodec="hevc", dur=6000.0),
+                         _pa)
+        _cmds = []
+        _run0 = globals()["run"]
+
+        def _fake_run(cmd, timeout=None):
+            _cmds.append(list(cmd))
+            Path(cmd[-1]).write_bytes(b"\0" * 1250000)
+            return 0, "", ""
+        _wd = Path(os.environ.get("TEMP", ".")) / "av1_selftest_uhdprobe"
+        _tools0 = dict(TOOLS)
+        try:
+            TOOLS.setdefault("ffmpeg", "ffmpeg")
+            # no encoder option probe through the stand-in run()
+            CAPS.setdefault("nvenc_opts", {})
+            _wd.mkdir(exist_ok=True)
+            globals()["run"] = _fake_run
+            _mb = uhd_sample_mbps("SRC.mkv", dict(_pi, vidx=0,
+                                                  vcodec="hevc",
+                                                  dur=6000.0),
+                                  _sp, 27, _wd, "selftest", _NL())
+        finally:
+            globals()["run"] = _run0
+        _c0 = _cmds[0] if _cmds else []
+        _ii = _c0.index("SRC.mkv") if "SRC.mkv" in _c0 else -1
+        t("uhd sample: %d windows, each seeked before the input and cut "
+          "to %g s with no sound" % (UHD_MEASURE_WINDOWS, UHD_MEASURE_SEC),
+          len(_cmds) == UHD_MEASURE_WINDOWS and _ii > 2
+          and _c0[_ii - 3] == "-ss" and "-an" in _c0
+          and _c0[_c0.index("-t") + 1] == "%.3f" % UHD_MEASURE_SEC
+          and _c0.index("-t") > _ii and _c0[-3] == "-f")
+        _ref = build_cmd("SRC.mkv", dict(_sp, audio=None),
+                         dict(_pi, vidx=0, vcodec="hevc", dur=6000.0), 27,
+                         Path("x.mkv"), va_only=True)
+        _st = list(_c0)
+        if "-ss" in _st and "-t" in _st:
+            del _st[_st.index("-t"):_st.index("-t") + 5]
+            del _st[_st.index("-ss"):_st.index("-ss") + 2]
+        t("uhd sample: otherwise the real encode's command, word for word",
+          len(_st) > 10 and _st[:-1] == _ref[:-1])
+        t("uhd sample: rate is bytes over sampled seconds (%.3f)" % _mb,
+          abs(_mb - 1250000 * 8.0 / UHD_MEASURE_SEC / 1e6) < 1e-9)
+        t("uhd sample: the sample files are deleted",
+          not any(_wd.glob("selftest.uhdprobe*")))
+        TOOLS.clear()
+        TOOLS.update(_tools0)
+        try:
+            _wd.rmdir()
+        except OSError:
+            pass
     finally:
         CAPS.clear()
         CAPS.update(_cs)
@@ -12017,19 +13719,774 @@ def selftest():
     _q = Path(_tfq.mkdtemp(prefix="_t_scan_"))
     try:
         for _rel in ("keep.mkv", "failed.mkv", "failed/out.mkv",
-                     "x/FAILED/out2.mkv", "sub/failed/out3.mkv", "sub/in.mkv"):
+                     "x/FAILED/out2.mkv", "sub/failed/out3.mkv", "sub/in.mkv",
+                     "faulted/bad.mkv", "duplicates_discarded/dup.mkv",
+                     "sub/Faulted/bad2.mkv"):
             (_q / _rel).parent.mkdir(parents=True, exist_ok=True)
             with open(_q / _rel, "wb") as _fq:
                 _fq.truncate(MIN_FILE_BYTES + 1)
         _got = sorted(i["path"].relative_to(_q).as_posix()
                       for i in scan_sources(_q))
-        t("queue: a failed folder in the source tree is not queued",
+        t("queue: failed, faulted and duplicates_discarded folders in the "
+          "source tree are not queued",
           _got == ["failed.mkv", "keep.mkv", "sub/in.mkv"])
         t("queue: a run pointed at a failed folder still queues it",
           [i["path"].name for i in scan_sources(_q / "failed")]
           == ["out.mkv"])
     finally:
         _shq.rmtree(_q, ignore_errors=True)
+    # ---- 0.301: AV1 sources, timestamps, duplicates, audio languages ----
+    t("av1: a 2160 or 1080 line AV1 source keeps its picture, copied",
+      av1_copy_video(2160) and av1_copy_video(1080))
+    t("av1: an AV1 source under 1080 lines is upconverted, not copied",
+      not av1_copy_video(800) and not av1_copy_video(720))
+    t("av1: an unreadable height copies; force_reencode re-encodes",
+      av1_copy_video(0)
+      and not av1_copy_video(2160, {"force_reencode": True}))
+    _tr0 = TARGET_RES
+    try:
+        globals()["TARGET_RES"] = 720
+        t("av1: under a 720 target, an 800 line AV1 source is copied",
+          av1_copy_video(800) and not av1_copy_video(480))
+    finally:
+        globals()["TARGET_RES"] = _tr0
+    # 0.309: an HDR picture under the standard height keeps its own size
+    _hi = {"w": 1920, "h": 802, "fps": 23.976, "vcodec": "hevc",
+           "pix": "yuv420p10le", "depth": 10, "hdr": "hdr10",
+           "trc": "smpte2084", "prim": "bt2020", "space": "bt2020nc",
+           "range": "tv", "audios": [], "subs": [], "dur": 7000.0,
+           "size": 8 * 10 ** 9, "vbr": 9e6, "field_order": "progressive"}
+    _ha = {"crop": None, "interlaced": False, "tier": "high", "notes": [],
+           "animation": False}
+    _hp = build_plan(_hi, _ha)
+    t("hdr: an 802-line HDR film (Blade Runner, 11-13) is encoded at its "
+      "own size, not stretched to 1080",
+      not _hp["upscaled"] and _hp["out_h"] == 802 and _hp["out_w"] == 1920
+      and not any("scale=" in c for c in _hp["chain"])
+      and "hdr_kept_at_own_size_1920x802" in _hp["notes"])
+    _hs = build_plan(dict(_hi, hdr="sdr", trc="bt709", prim="bt709",
+                          space="bt709"), _ha)
+    t("hdr: the same picture in SDR is still upconverted to 1080",
+      _hs["upscaled"] and _hs["out_h"] == 1080)
+    try:
+        globals()["HDR_KEEP_OWN_SIZE"] = False
+        t("hdr: hdr_keep_own_size = 0 stretches it as before",
+          build_plan(_hi, _ha)["upscaled"])
+    finally:
+        globals()["HDR_KEEP_OWN_SIZE"] = True
+    # 0.309: one GPU job at a time
+    import threading as _th9
+    _seen9 = {"max": 0, "now": 0}
+    _lk9 = _th9.Lock()
+
+    @one_gpu_job
+    def _gjob():
+        with _lk9:
+            _seen9["now"] += 1
+            _seen9["max"] = max(_seen9["max"], _seen9["now"])
+        time.sleep(0.05)
+        with _lk9:
+            _seen9["now"] -= 1
+        return "ran"
+    _ts9 = [_th9.Thread(target=_gjob) for _ in range(4)]
+    for _x in _ts9:
+        _x.start()
+    for _x in _ts9:
+        _x.join()
+    t("gpu queue: four GPU jobs started together ran one at a time",
+      _seen9["max"] == 1 and _gjob() == "ran")
+    t("gpu queue: the encode, the samples and the AI upscale all take it",
+      all(hasattr(f, "__wrapped__")
+          for f in (run_encode, uhd_sample_mbps, sr_encode)))
+    t("gpu queue: every whisper call goes through it",
+      "SB.whisper_srt(" not in _insp.getsource(acquire_subs)
+      and "whisper_in_gpu_queue(" in _insp.getsource(acquire_subs))
+    import av1_subs as _SB9
+    _w_real = _SB9.whisper_srt
+    _order9 = []
+    try:
+        _SB9.whisper_srt = lambda *a, **k: _order9.append("whisper") or "x"
+        GPU_LOCK.acquire()
+        _wt = _th9.Thread(target=lambda: whisper_in_gpu_queue(log=None))
+        _wt.start()
+        time.sleep(0.15)
+        _order9.append("encode still running")
+        GPU_LOCK.release()
+        _wt.join(5)
+        t("gpu queue: whisper started while an encode holds the card "
+          "waits for it to finish",
+          _order9 == ["encode still running", "whisper"])
+    finally:
+        _SB9.whisper_srt = _w_real
+    # 0.309: the file name before an id stored inside the file
+    import av1_metadata as _MD9
+    _core9 = _MD9._tmdb_lookup_ids_first
+    _calls9 = []
+    try:
+        def _fake_core(api_key, parsed, dur, ids=None, log=None):
+            _calls9.append(dict(ids or {}))
+            if (ids or {}).get("tmdb") == "111":
+                return {"id": 111, "title": "From The Tag"}
+            if (ids or {}).get("tmdb") == "555":
+                return {"id": 555, "title": "Pinned"}
+            if not ids and parsed.get("title") == "Good Name":
+                return {"id": 222, "title": "From The Name"}
+            return None
+        _MD9._tmdb_lookup_ids_first = _fake_core
+        _r9 = _MD9.tmdb_lookup("k", {"title": "Good Name"}, 6000,
+                               {"tmdb": "111"})
+        t("names: a readable file name beats an id stored inside the file",
+          _r9["id"] == 222 and _calls9[0] == {})
+        del _calls9[:]
+        _r9 = _MD9.tmdb_lookup("k", {"title": "Unreadable"}, 6000,
+                               {"tmdb": "111"})
+        t("names: when the name finds nothing, the stored id is used",
+          _r9["id"] == 111 and _calls9 == [{}, {"tmdb": "111"}])
+        del _calls9[:]
+        _r9 = _MD9.tmdb_lookup("k", {"title": "Good Name"}, 6000,
+                               {"tmdb": "111", "pinned": "555"})
+        t("names: an id pinned to the file name in the overrides file "
+          "comes before both",
+          _r9["id"] == 555 and _calls9 == [{"tmdb": "555"}])
+    finally:
+        _MD9._tmdb_lookup_ids_first = _core9
+    # 0.309: the visual check reads the first ten minutes only
+    _pop9 = subprocess.run
+    _cmds9 = []
+    try:
+        class _R9:
+            returncode = 0
+            stdout = bytes(range(144)) * 3
+        _MD9.subprocess.run = lambda cmd, **k: _cmds9.append(
+            [str(c) for c in cmd]) or _R9()
+        _fr9 = _MD9.video_dhash_stream("ffmpeg", "x.mkv", 7200.0,
+                                       every=1.0, first=600.0)
+        t("visual check: only the first 600 s are read, on the GPU, one "
+          "frame a second",
+          _cmds9 and "-t" in _cmds9[0]
+          and _cmds9[0][_cmds9[0].index("-t") + 1] == "600.000"
+          and _cmds9[0].index("-t") < _cmds9[0].index("-i")
+          and "cuda" in _cmds9[0]
+          and "fps=1/1.000000" in " ".join(_cmds9[0]) and len(_fr9) >= 1)
+        t("visual check: ten minutes at one frame a second is the "
+          "setting", _MD9.VERIFY_FIRST_SEC == 600.0
+          and _MD9.VERIFY_FIRST_EVERY_SEC == 1.0)
+    finally:
+        _MD9.subprocess.run = _pop9
+    # 0.308: the log of finished films, and the stale source copy
+    _pr = processed_rows({
+        "Corpse_bride_2005_1080p_brrip_x264_bokutox_yify.mp4": {
+            "status": "done", "out": "Corpse_Bride-(2005)-AV1_1080p.mkv",
+            "updated": "2026-11-12 09:58:26", "in_bytes": 1131134976,
+            "out_bytes": 1288490188,
+            "notes": ["identified_3933", "renamed"]},
+        "Dune20212160pAV122-Jun.-2022.mp4": {
+            "status": "done", "out": "Dune-(2021)-AV1_1606p.mkv",
+            "updated": "2026-11-07 12:29:59",
+            "notes": ["av1_video_copied", "identified_438631"]},
+        "Galaxy Quest (1999).mkv": {
+            "status": "done", "updated": "2026-10-19 01:00:00",
+            "out": "Galaxy_Quest-(1999)-AV1_1080p.mkv",
+            "notes": ["upscaled_to_1080_lines", "sr_backend_cuda"]},
+        "007_02_x.mp4": {
+            "status": "done", "updated": "2026-11-01 01:00:00",
+            "out": "007_02-From_Russia_with_Love-(1963)-AV1_1080p.mkv",
+            "notes": []},
+        "queued.mkv": {"status": "requeued", "out": "X-(2000)-AV1_1080p.mkv"},
+        "faulty.mkv": {"status": "faulted"}})
+    t("processed log: one row per finished film, oldest first; queued "
+      "and faulted films are not in it",
+      [r["title"] for r in _pr] == ["Galaxy Quest", "From Russia with Love",
+                                    "Dune", "Corpse Bride"])
+    t("processed log: title, year, TMDB id, height and sizes are filled in",
+      _pr[3]["year"] == "2005" and _pr[3]["tmdb_id"] == "3933"
+      and _pr[3]["lines"] == "1080" and _pr[3]["output_gb"] == "1.20"
+      and _pr[3]["source_gb"] == "1.05" and _pr[1]["title"]
+      == "From Russia with Love")
+    t("processed log: how each film was made is stated",
+      [r["how"] for r in _pr] == ["AI upscaled", "encoded",
+                                  "picture copied (already AV1)", "encoded"])
+    import tempfile as _tfp
+    _qlog = logging.getLogger("av1.selftest.quiet")
+    _qlog.propagate = False
+    _pd = Path(_tfp.mkdtemp(prefix="av1st_stale_"))
+    try:
+        _dst = _pd / "lib" / "Movies"
+        _dst.mkdir(parents=True)
+        (_dst / "Film_x264_yify.mp4").write_bytes(b"s" * 1000)
+        (_dst / "Film_x264_yify.info").write_text("x")
+        (_dst / "Film-(2000)-AV1_1080p.mkv").write_bytes(b"a" * 1200)
+        (_dst / "Other_x264.mp4").write_bytes(b"o" * 999)
+
+        class _Jp:
+            data = {"files": {"Film_x264_yify.mp4": {
+                "status": "done", "out": "Film-(2000)-AV1_1080p.mkv",
+                "updated": "2026-11-14 10:00:00", "notes": []}}}
+        _cx = {"dst": _dst, "journal": _Jp()}
+        _mv = retire_stale_copy(_cx, "Film_x264_yify.mp4",
+                                _dst / "Film-(2000)-AV1_1080p.mkv", 1000,
+                                _qlog)
+        t("stale copy: the source's own copy in the destination is set "
+          "aside with its sidecar, beside the destination, not deleted",
+          len(_mv) == 2 and not (_dst / "Film_x264_yify.mp4").exists()
+          and (_pd / "lib" / STALE_COPY_DIR / "Film_x264_yify.mp4").exists()
+          and (_pd / "lib" / STALE_COPY_DIR / "Film_x264_yify.info").exists()
+          and (_dst / "Film-(2000)-AV1_1080p.mkv").exists())
+        t("stale copy: a file of a different size is not the source's "
+          "copy and stays",
+          retire_stale_copy(_cx, "Other_x264.mp4",
+                            _dst / "Film-(2000)-AV1_1080p.mkv", 1000,
+                            _qlog) == []
+          and (_dst / "Other_x264.mp4").exists())
+        t("stale copy: a finished file that kept its source's name is "
+          "never set aside as its own stale copy",
+          retire_stale_copy(_cx, "Film-(2000)-AV1_1080p.mkv",
+                            _dst / "Film-(2000)-AV1_1080p.mkv", 1200,
+                            _qlog) == []
+          and (_dst / "Film-(2000)-AV1_1080p.mkv").exists())
+        # 0.309: an unidentified film keeps its source's name stem, so
+        # Film2.info beside it is the FINISHED film's, not the old copy's
+        (_dst / "Film2.mp4").write_bytes(b"s" * 700)
+        (_dst / "Film2.mkv").write_bytes(b"a" * 900)
+        (_dst / "Film2.info").write_text("the finished film's sidecar")
+        _mv2 = retire_stale_copy(_cx, "Film2.mp4", _dst / "Film2.mkv", 700,
+                                 _qlog)
+        t("stale copy: when the finished film kept the source's name, its "
+          "own sidecar is not taken with the old copy",
+          len(_mv2) == 1 and not (_dst / "Film2.mp4").exists()
+          and (_dst / "Film2.info").exists()
+          and (_dst / "Film2.mkv").exists())
+        t("processed log: written to the destination as a CSV with a "
+          "header",
+          write_processed_log(_cx, _qlog) == 1
+          and (_dst / PROCESSED_LOG).read_text(encoding="utf-8-sig")
+          .splitlines()[0].startswith("finished,title,year,tmdb_id")
+          and "Film-(2000)-AV1_1080p.mkv" in
+          (_dst / PROCESSED_LOG).read_text(encoding="utf-8-sig"))
+    finally:
+        shutil.rmtree(_pd, ignore_errors=True)
+    # 0.308: the rename pass names a file by its own height
+    t("rename pass: the plan carries the finished file's height",
+      '"out_h": int(info.get("h") or 0) or 1080'
+      in _insp.getsource(metadata_pass))
+    # 0.307: the target as a hard ceiling
+    t("cap: off by default, so a 4K AV1 source is copied as before",
+      not CAP_TO_TARGET and av1_copy_video(2160))
+    try:
+        globals()["CAP_TO_TARGET"] = True
+        globals()["TARGET_RES"] = 1080
+        t("cap: at a 1080 target a 4K or 1608-line AV1 source is "
+          "re-encoded down, not copied",
+          not av1_copy_video(2160) and not av1_copy_video(1608))
+        t("cap: at a 1080 target a 1080-line AV1 source is still copied, "
+          "an 800-line one still upconverted, an unreadable one copied",
+          av1_copy_video(1080) and not av1_copy_video(800)
+          and av1_copy_video(0))
+        globals()["TARGET_RES"] = 2160
+        t("cap: at the 4K target only an AV1 source over 2160 lines is "
+          "re-encoded",
+          av1_copy_video(2160) and av1_copy_video(1608)
+          and not av1_copy_video(4320))
+        globals()["TARGET_RES"] = 720
+        t("cap: at a 720 target a 1080-line AV1 source comes down, a "
+          "720-line one is copied",
+          not av1_copy_video(1080) and av1_copy_video(720))
+        _vi7 = {"w": 3840, "h": 2160, "fps": 23.976, "vcodec": "av1",
+                "pix": "yuv420p10le", "depth": 10, "hdr": "sdr",
+                "trc": "bt709", "prim": "bt709", "space": "bt709",
+                "range": "tv", "audios": [], "subs": [], "dur": 6000.0,
+                "size": 4 * 10 ** 9, "vbr": 5e6, "field_order": "progressive"}
+        globals()["TARGET_RES"] = 1080
+        _p7 = build_plan(_vi7, {"crop": None, "interlaced": False,
+                                "tier": "high", "notes": [],
+                                "animation": False})
+        t("cap: that 4K AV1 film is then planned as a 1080-line encode",
+          _p7["downscaled"] and _p7["out_h"] == 1080
+          and not _p7.get("video_copy"))
+    finally:
+        globals()["CAP_TO_TARGET"] = False
+        globals()["TARGET_RES"] = _tr0
+    # 0.302: the copied picture's plan and command
+    _cs2 = dict(CAPS)
+    _tools2 = dict(TOOLS)
+    try:
+        for _k in ("libvmaf", "libplacebo", "zscale"):
+            CAPS.setdefault(_k, False)
+        CAPS["hwaccel_ok"] = "cuda"
+        CAPS.setdefault("nvenc_opts", {})
+        TOOLS.setdefault("ffmpeg", "ffmpeg")
+        _vi = {"w": 3840, "h": 1608, "depth": 10, "hdr": "hdr10",
+               "prim": "bt2020", "space": "bt2020nc", "trc": "smpte2084",
+               "range": "tv", "fps": 23.976, "audios": [], "subs": [],
+               "dur": 6000.0, "size": 10 ** 10, "vidx": 0, "vcodec": "av1",
+               "vbr": 9e6}
+        _va = {"crop": None, "interlaced": False, "tier": "high",
+               "notes": [], "animation": True}
+        _vp = copy_video_plan(build_plan(_vi, _va), _vi)
+        t("av1 copy: the plan cancels every picture step and names the "
+          "stored frame",
+          _vp["video_copy"] and not _vp["chain"] and not _vp["upscaled"]
+          and not _vp["uhd_master"] and not _vp["gate"]
+          and (_vp["out_w"], _vp["out_h"]) == (3840, 1608)
+          and "av1_video_copied" in _vp["notes"])
+        _vc = build_cmd("SRC.mkv", _vp, _vi, 25, Path("out.mkv"),
+                        va_only=True)
+        t("av1 copy: the command copies the picture - no filter, no "
+          "encoder, no hardware decode",
+          "-c:v" in _vc and _vc[_vc.index("-c:v") + 1] == "copy"
+          and "-vf" not in _vc and "-cq" not in _vc and "-hwaccel" not in _vc
+          and not any("nvenc" in str(x) for x in _vc))
+        _vn = build_cmd("SRC.mkv", build_plan(dict(_vi, vcodec="hevc"), _va),
+                        dict(_vi, vcodec="hevc"), 25, Path("out.mkv"),
+                        va_only=True)
+        t("av1 copy: a normal file still gets its filters and encoder",
+          "-vf" in _vn and "-hwaccel" in _vn)
+        # 0.306: the encoder keeps the source's timestamps
+        t("timestamps: a normal encode runs on the filter's clock, set "
+          "right after the passthrough flag",
+          "-enc_time_base" in _vn
+          and _vn[_vn.index("-enc_time_base") + 1] == "filter"
+          and _vn[_vn.index("-enc_time_base") - 1] == "passthrough"
+          and _vn.index("-enc_time_base") < _vn.index("-c:v"))
+        t("timestamps: a copied picture has no encoder clock to set",
+          "-enc_time_base" not in _vc)
+        try:
+            globals()["KEEP_SOURCE_TIMESTAMPS"] = False
+            t("timestamps: keep_source_timestamps = 0 is the old command",
+              "-enc_time_base" not in build_cmd(
+                  "SRC.mkv", build_plan(dict(_vi, vcodec="hevc"), _va),
+                  dict(_vi, vcodec="hevc"), 25, Path("out.mkv"),
+                  va_only=True))
+        finally:
+            globals()["KEEP_SOURCE_TIMESTAMPS"] = True
+    finally:
+        CAPS.clear()
+        CAPS.update(_cs2)
+        TOOLS.clear()
+        TOOLS.update(_tools2)
+    t("size cap: a file that is not AI upscaled may not grow at all",
+      size_cap_bytes({"size": 1000, "w": 1920}) == (1000, 0)
+      and size_cap_bytes({"size": 1000, "w": 1280}) == (1000, 0)
+      and size_cap_bytes({"size": 1000, "w": 3840}) == (1000, 0))
+    _scd = SIZE_CAP_PCT_DIRECT
+    try:
+        globals()["SIZE_CAP_PCT_DIRECT"] = -1
+        t("size cap: size_cap_pct_direct = -1 switches only that cap off",
+          size_cap_bytes({"size": 1000, "w": 1920}) == (0, 0)
+          and size_cap_bytes({"size": 1000, "w": 1920}, ai=True)
+          == (1500, 50))
+    finally:
+        globals()["SIZE_CAP_PCT_DIRECT"] = _scd
+    # 0.303: only the picture is measured against the source file
+    class _NL4:
+        def info(self, *a): pass
+        warning = debug = info
+    _pz = {"notes": [], "audio": None}
+    plan_size_cap({"size": 10 ** 9, "dur": 1000.0, "w": 1920,
+                   "audios": [{"idx": 1, "lang": "eng", "ch": 6,
+                               "codec": "dts", "bit_rate": 4500000}]},
+                  _pz, None, None, _NL4())
+    t("size cap: the picture alone may use the whole source file's size; "
+      "a 4.5 Mbps DTS track takes nothing from it",
+      _pz["size_cap"]["other"] == 0
+      and _pz["size_cap"]["cap"] == 10 ** 9
+      and _pz["size_cap"]["video_kbps"]
+      == int(10 ** 9 * SIZE_CAP_MARGIN * 8 / 1000.0 / 1000.0))
+    t("4K budget: no sound reservation is taken off the picture's share",
+      abs(uhd_budget({"dur": 8000.0, "size": 5 * 1024 ** 3,
+                      "audios": [{"idx": 1, "lang": "eng", "ch": 8,
+                                  "codec": "truehd", "bit_rate": 0}]})
+          - 5 * 1024 ** 3 * 8 / 8000.0 / 1e6) < 1e-9)
+    # 0.304: the size prediction's headroom
+    t("size predict: Return of the King's samples (96 pct of the cap) now "
+      "go straight to the cap",
+      predicted_over_cap(6.106, 6366))
+    # 0.305: Lethal Weapon (86 pct) landed at 103 pct, inside the 10 pct
+    # tolerance, so its CQ encode would now be kept: encoded at its CQ
+    t("size predict: Lethal Weapon's 86 pct is now encoded at its CQ "
+      "(its 103 pct result is inside the tolerance)",
+      not predicted_over_cap(8.333, 9691))
+    t("size predict: past 88 pct (80 pct of cap + 10) goes to the cap",
+      predicted_over_cap(9.0, 10000) and not predicted_over_cap(8.7, 10000))
+    t("size predict: a film sampling at 60 pct of the cap is encoded at "
+      "its CQ", not predicted_over_cap(5.0, 8475))
+    t("size predict: no samples, no decision", not predicted_over_cap(0, 8475))
+    # 0.305: the tolerance and the live size watch
+    _tol_save = SIZE_CAP_TOLERANCE_PCT
+    t("size tolerance: the limit is the cap + 10 pct",
+      size_cap_limit({"cap": 1000000}) == 1100000)
+    t("size tolerance: no cap, no limit", size_cap_limit({}) == 0
+      and size_cap_limit(None) == 0)
+    _akira_cap = 3047474962
+    _akira_pic = 3103000000          # 102 pct: encoded twice on 11-08
+    t("size tolerance: Akira's 102 pct picture is inside the limit",
+      _akira_cap < _akira_pic <= size_cap_limit({"cap": _akira_cap}))
+    try:
+        globals()["SIZE_CAP_TOLERANCE_PCT"] = 0
+        t("size tolerance: size_cap_tolerance_pct = 0 is the strict cap",
+          size_cap_limit({"cap": 1000000}) == 1000000)
+    finally:
+        globals()["SIZE_CAP_TOLERANCE_PCT"] = _tol_save
+    _lim = 1100000000                 # picture limit, bytes
+    _dur = 7000.0
+    _snd = 100000.0                   # sound, bytes a second
+    _rate_over = 1.30 * _lim / _dur   # picture bytes a second, 130 pct
+    _rate_ok = 0.95 * _lim / _dur
+    t("size watch: nothing judged before 15 pct",
+      size_watch_verdict((_rate_over + _snd) * 700, 700, _dur, _snd,
+                         _lim)[0] == "early")
+    _v, _pj = size_watch_verdict((_rate_over + _snd) * 1400, 1400, _dur,
+                                 _snd, _lim)
+    t("size watch: a picture heading for 130 pct of its limit is over "
+      "at 20 pct", _v == "over" and abs(_pj - 1.30 * _lim) < 1e6)
+    _v, _pj = size_watch_verdict((_rate_ok + _snd) * 1400, 1400, _dur,
+                                 _snd, _lim)
+    t("size watch: one heading for 95 pct is ok, and the sound is not "
+      "counted as picture", _v == "ok" and abs(_pj - 0.95 * _lim) < 1e6)
+    t("size watch: a picture already past its limit is over at any point",
+      size_watch_verdict(_lim + _snd * 100 + 1, 100, _dur, _snd,
+                         _lim)[0] == "over")
+    t("size watch: nothing written yet decides nothing",
+      size_watch_verdict(0, 0, _dur, _snd, _lim)[0] == "early")
+    # a CQ encode wanders: the 11-05..11-08 one that finished at 106 pct
+    # of its cap projected 116 pct (105 of the limit) at 20 pct
+    _r105 = 1.05 * _lim / _dur
+    t("size watch: a CQ encode heading 5 pct past its limit at 20 pct is "
+      "left to run",
+      size_watch_verdict((_r105 + _snd) * 1400, 1400, _dur, _snd, _lim,
+                         steady=False)[0] == "ok")
+    t("size watch: the same CQ encode at 60 pct is stopped",
+      size_watch_verdict((_r105 + _snd) * 4200, 4200, _dur, _snd, _lim,
+                         steady=False)[0] == "over")
+    t("size watch: a CQ encode heading 30 pct past at 20 pct is stopped",
+      size_watch_verdict((_rate_over + _snd) * 1400, 1400, _dur, _snd,
+                         _lim, steady=False)[0] == "over")
+    t("size watch: an average-rate encode 5 pct past at 20 pct is stopped",
+      size_watch_verdict((_r105 + _snd) * 1400, 1400, _dur, _snd,
+                         _lim)[0] == "over")
+    # the watch inside run_encode, against a stand-in ffmpeg that prints
+    # -progress lines for a 100 s film at a chosen rate
+    _fake = ("import sys,time\n"
+             "r=float(sys.argv[1])\n"
+             "for i in range(1,101):\n"
+             "    print('frame=%d' % (i*24))\n"
+             "    print('total_size=%d' % int(r*i))\n"
+             "    print('out_time_ms=%d' % (i*1000000))\n"
+             "    print('speed=1x')\n"
+             "    print('progress=continue', flush=True)\n"
+             "    time.sleep(0.01)\n")
+    _pe_save = PROGRESS_EVERY_SEC
+    _lr_save = globals()["log_resources"]
+    _qlog = logging.getLogger("av1.selftest.watch")
+    _qlog.propagate = False
+    try:
+        globals()["PROGRESS_EVERY_SEC"] = 0.0
+        globals()["log_resources"] = lambda *a, **k: None
+        _w = {"limit": 1000000, "other_bps": 1000.0}
+        _rc, _tl = run_encode([sys.executable, "-c", _fake, "13000"], 100.0,
+                              _qlog, "selftest", fps=24, size_watch=_w)
+        t("size watch: run_encode stops an encode heading for 120 pct "
+          "soon after 15 pct",
+          _rc == RC_SIZE_WATCH and 15.0 <= _w.get("stopped_at_pct", 0)
+          <= 25.0)
+        _w = {"limit": 1000000, "other_bps": 1000.0}
+        _rc, _tl = run_encode([sys.executable, "-c", _fake, "10500"], 100.0,
+                              _qlog, "selftest", fps=24, size_watch=_w)
+        t("size watch: and lets one heading for 95 pct finish",
+          _rc == 0 and "stopped_at_pct" not in _w)
+        _rc, _tl = run_encode([sys.executable, "-c", _fake, "13000"], 100.0,
+                              _qlog, "selftest", fps=24)
+        t("size watch: an unwatched encode is never stopped", _rc == 0)
+        # 0.306: ffmpeg's own exit 123 is not a size stop
+        _rc, _tl = run_encode([sys.executable, "-c",
+                               "import sys; sys.exit(123)"], 100.0, _qlog,
+                              "selftest", fps=24,
+                              size_watch={"limit": 1000000,
+                                          "other_bps": 0.0})
+        t("size watch: a process that exits 123 by itself is a failure, "
+          "not a size stop", _rc == 123 and _rc != RC_SIZE_WATCH
+          and RC_SIZE_WATCH < 0)
+    finally:
+        globals()["PROGRESS_EVERY_SEC"] = _pe_save
+        globals()["log_resources"] = _lr_save
+    # 0.306: a sound track that states no bitrate is measured
+    _run_m = globals()["run"]
+    _tools_m = dict(TOOLS)
+    try:
+        TOOLS["ffprobe"] = "ffprobe"
+        _pk = "".join("codec_type=audio\nduration_time=0.020000\nsize=650\n"
+                      for _ in range(1000))
+        _seen = {}
+
+        def _fake_probe(cmd, timeout=None):
+            _seen["cmd"] = [str(c) for c in cmd]
+            return 0, _pk, ""
+        globals()["run"] = _fake_probe
+        _bps = measure_audio_bps("x.mkv", 1, 6000.0)
+        t("audio rate: 650 bytes every 20 ms reads as 260 kbps",
+          abs(_bps - 260000.0) < 1.0)
+        t("audio rate: a film is sampled at six points, not read whole",
+          "-read_intervals" in _seen["cmd"]
+          and _seen["cmd"][_seen["cmd"].index("-read_intervals") + 1]
+          .count("%+20") == 6)
+        measure_audio_bps("x.mkv", 1, 100.0)
+        t("audio rate: a short clip is read whole",
+          "-read_intervals" not in _seen["cmd"])
+        _ia = {"dur": 6000.0, "audios": [
+            {"idx": 1, "codec": "aac", "ch": 6, "bit_rate": 0},
+            {"idx": 2, "codec": "ac3", "ch": 6, "bit_rate": 640000}]}
+        _iw = info_with_measured_audio(_ia, "x.mkv", _qlog)
+        t("audio rate: only the track with no stated bitrate is measured, "
+          "and the original info is left alone",
+          abs(_iw["audios"][0]["bit_rate"] - 260000.0) < 1.0
+          and _iw["audios"][1]["bit_rate"] == 640000
+          and _ia["audios"][0]["bit_rate"] == 0)
+        _ab0 = audio_args_bytes(["-map", "0:1", "-c:a:0", "copy"], _ia,
+                                6000.0)
+        _ab1 = audio_args_bytes(["-map", "0:1", "-c:a:0", "copy"], _iw,
+                                6000.0)
+        t("audio rate: the copied 5.1 AAC track counts 260 kbps, not the "
+          "assumed 1152 (The New Guy, 11-13)",
+          abs(_ab0 - 1152000 / 8.0 * 6000) < 1
+          and abs(_ab1 - 260000 / 8.0 * 6000) < 1)
+        globals()["run"] = lambda cmd, timeout=None: (
+            0, "codec_type=video\nduration_time=0.04\nsize=90000\n" * 500,
+            "")
+        t("audio rate: a picture track at that index is not taken for "
+          "sound", measure_audio_bps("x.mkv", 0, 6000.0) == 0.0)
+        globals()["run"] = lambda cmd, timeout=None: (1, "", "boom")
+        t("audio rate: unreadable gives 0 and the assumption stands",
+          measure_audio_bps("x.mkv", 1, 6000.0) == 0.0
+          and info_with_measured_audio(_ia, "x.mkv", _qlog)["audios"][0]
+          ["bit_rate"] == 0)
+    finally:
+        globals()["run"] = _run_m
+        TOOLS.clear()
+        TOOLS.update(_tools_m)
+    # 0.304: third-party AV1 names
+    import av1_metadata as _MDn
+    _pn = _MDn.parse_path(
+        "Mad_Max_Fury_Road_2015_4K_Hdr_2160P_Bdrip_Ita_Eng_X265nahom"
+        "AV103-Jul.-2020.mp4")
+    t("names: the AV1 encode-date stamp is not the film's year (Mad Max "
+      "2015, not 2020)",
+      _pn["year"] == 2015 and _pn["title"] == "Mad Max Fury Road")
+    _pn = _MDn.parse_path("Marvel_06_Thor20114khdr2160pbdrip Ita Eng "
+                          "X265nahomAV105-Mar.-2021.mp4")
+    t("names: a year glued to the title is set apart (Thor, 2011)",
+      _pn["year"] == 2011 and _pn["title"] == "Thor"
+      and _pn["universe"] == "Marvel")
+    t("names: ordinary names are left exactly as they were",
+      all(_MDn.clean_release_name(_x) == _x for _x in (
+          "The.Help.2011.1080p.BluRay.AV1-SWAXXON.mkv",
+          "Blade_runner_2049_2017_1080p_bluray_x264-[yts_ag].mp4",
+          "1984_1984_1080P_bluray_x264_yify.mp4",
+          "Back_to_the_future_part_iii_(1990)__[2160p_x265_10bit_fs93_joy].mkv")))
+    _get0, _tl0 = _MDn._get, _MDn.tmdb_lookup
+    try:
+        def _fake_get(url):
+            if "/discover/movie" in url and "primary_release_year=1990" in url:
+                return {"results": [{"title": "Ghost"},
+                                    {"title": "The Hunt for Red October"}],
+                        "total_pages": 1}
+            return None
+
+        def _fake_lookup(key, parsed, dur, ids=None, log=None):
+            if parsed.get("title") == "The Hunt for Red October" or (
+                    parsed.get("title") == "Dune"
+                    and parsed.get("year") == 2021):
+                return {"title": parsed["title"], "id": 1}
+            return None
+        _MDn._get, _MDn.tmdb_lookup = _fake_get, _fake_lookup
+        _m1, _p1 = _MDn.lookup_with_fallbacks(
+            "k", _MDn.parse_path("Huntforredoctober19904khdr2160pbdrip Ita "
+                                 "Eng X265nahomAV114-Dec.-2022.mp4"),
+            8107.0, {}, None, [])
+        t("names: a run-together title is matched against its year's films",
+          (_m1 or {}).get("title") == "The Hunt for Red October"
+          and _m1.get("_found_by") == "run_together_title")
+        _m2, _ = _MDn.lookup_with_fallbacks(
+            "k", _MDn.parse_path("Dunexyz.mkv"), 9000.0, {}, None,
+            ["Dune.2021.2160p.WEBRip.x265.10bit.SDR.DDP5.1.Atmos-SWTYBLZ"])
+        t("names: the release name a file carries is tried",
+          (_m2 or {}).get("_found_by") == "embedded_release_name")
+        _m3, _ = _MDn.lookup_with_fallbacks(
+            "k", _MDn.parse_path("Nothingmatcheshere2001.mkv"), 6000.0, {},
+            None, [])
+        t("names: nothing found means the file keeps its own name",
+          _m3 is None)
+    finally:
+        _MDn._get, _MDn.tmdb_lookup = _get0, _tl0
+    if (Path(__file__).resolve().parent / NAME_OVERRIDES_FILE).is_file():
+        t("names: an override pins Pinocchio's TMDB id",
+          name_override_ids("Guillermodeltorospinocchio20222 160Px264AV114-"
+                            "Dec.-2022.mp4") == {"tmdb": "555604"})
+    t("timestamps: a clean picture has no shared timestamps",
+      pts_fault([0, 42, 83, 125, 167]) == (5, 0))
+    # Fanboys' pattern: gaps of 41, 0, 84, 42 ms
+    _fb = []
+    _p = 0
+    for _k in range(400):
+        _fb.append(_p)
+        _p += (41, 0, 84, 42)[_k % 4]
+    t("timestamps: the Fanboys pattern is counted",
+      pts_fault(_fb) == (400, 100))
+    _run0 = globals()["run"]
+    _tools1 = dict(TOOLS)
+
+    class _NL2:
+        def info(self, *a): pass
+        warning = debug = error = info
+    try:
+        TOOLS.setdefault("ffprobe", "ffprobe")
+        globals()["run"] = lambda cmd, timeout=None: (
+            0, "\n".join(str(x) for x in _fb * 10), "")
+        _tf1 = picture_timestamp_fault("x.mkv", _NL2())
+        _clean = [int(i * 41.708) for i in range(4000)]
+        _few = list(_clean)
+        _few[100] = _few[99]
+        globals()["run"] = lambda cmd, timeout=None: (
+            0, "\n".join(str(x) for x in _few), "")
+        _tf2 = picture_timestamp_fault("x.mkv", _NL2())
+        globals()["run"] = lambda cmd, timeout=None: (1, "", "boom")
+        _tf3 = picture_timestamp_fault("x.mkv", _NL2())
+    finally:
+        globals()["run"] = _run0
+        TOOLS.clear()
+        TOOLS.update(_tools1)
+    t("timestamps: a Fanboys-like picture is a fault",
+      "share a timestamp" in _tf1)
+    t("timestamps: one shared timestamp in 4000 frames is not a fault",
+      _tf2 == "")
+    t("timestamps: an unreadable file is never failed by this check",
+      _tf3 == "")
+    t("timestamps: it is one of the fault stages that go to faulted",
+      "timestamps" in FAULT_STAGES and "source_damaged" in FAULT_STAGES)
+    _q4h = source_quality({"w": 3840, "hdr": "hdr10", "depth": 10,
+                           "vbr": 40e6})
+    _q4s = source_quality({"w": 3840, "hdr": "sdr", "depth": 10,
+                           "vbr": 60e6})
+    _q1h = source_quality({"w": 1920, "hdr": "hdr10", "depth": 10,
+                           "vbr": 9e6})
+    _q1s = source_quality({"w": 1920, "hdr": "sdr", "depth": 8,
+                           "vbr": 30e6})
+    _q7 = source_quality({"w": 1280, "hdr": "sdr", "depth": 8,
+                          "vbr": 9e6})
+    t("duplicates: 4K HDR > 4K SDR > 1080 HDR > 1080 SDR > 720",
+      _q4h > _q4s > _q1h > _q1s > _q7)
+    t("duplicates: a scope film with or without its bars ranks alike",
+      source_quality({"w": 1920, "h": 800, "hdr": "sdr", "depth": 8,
+                      "vbr": 5e6})[:3]
+      == source_quality({"w": 1920, "h": 1080, "hdr": "sdr", "depth": 8,
+                         "vbr": 5e6})[:3])
+    # the decision, on a stand-in library: no TMDB, no ffprobe
+    import tempfile as _tfd, shutil as _shd
+    _dd = Path(_tfd.mkdtemp(prefix="_t_dup_"))
+    _cache0 = dict(_TMDB_META_CACHE)
+    try:
+        (_dd / "src").mkdir()
+        (_dd / "dst").mkdir()
+
+        class _J:
+            def __init__(self):
+                self.data = {"files": {}}
+
+            def get(self, k):
+                return self.data["files"].get(k)
+
+            def update(self, k, **kw):
+                self.data["files"].setdefault(k, {}).update(kw)
+        _jd = _J()
+        _ctx = {"src": _dd / "src", "dst": _dd / "dst", "journal": _jd}
+        (_dd / "dst" / "DC_03-The_Dark_Knight_Rises-(2012)-AV1_2160p.mkv"
+         ).write_bytes(b"x")
+        _jd.data["files"]["dkr_4k.mkv"] = {
+            "status": "done", "notes": ["identified_49026"],
+            "out": "DC_03-The_Dark_Knight_Rises-(2012)-AV1_2160p.mkv",
+            "src_q": list(_q4h), "src_dur": 9870.0}
+        _meta = {"id": 49026, "title": "The Dark Knight Rises"}
+        for _n in ("dkr_yify.mp4", "dkr_remux.mkv", "dkr_tv.mkv",
+                   "endgame.mkv"):
+            (_dd / "src" / _n).write_bytes(b"x")
+            _TMDB_META_CACHE[_n] = dict(_meta)
+        (_dd / "src" / "dkr_yify.info").write_bytes(b"i")
+        _TMDB_META_CACHE["endgame.mkv"] = {"id": 49026,
+                                           "title": "Avengers: Endgame"}
+        _NL3 = _NL2()
+        _r1 = duplicate_decision(_ctx, "dkr_yify.mp4",
+                                 {"w": 1920, "hdr": "sdr", "depth": 8,
+                                  "vbr": 2e6, "dur": 9870.0},
+                                 _dd / "src" / "dkr_yify.mp4", _NL3)
+        t("duplicates: a worse source of a finished film is set aside, "
+          "with its sidecar, and not encoded",
+          _r1 == {"action": "discard"}
+          and (_dd / "src" / DUPLICATES_DIR / "dkr_yify.mp4").exists()
+          and (_dd / "src" / DUPLICATES_DIR / "dkr_yify.info").exists()
+          and not (_dd / "src" / "dkr_yify.mp4").exists()
+          and _jd.get("dkr_yify.mp4")["status"] == "duplicate_discarded")
+        _r2 = duplicate_decision(_ctx, "dkr_remux.mkv",
+                                 {"w": 3840, "hdr": "hdr10", "depth": 10,
+                                  "vbr": 70e6, "dur": 9870.0},
+                                 _dd / "src" / "dkr_remux.mkv", _NL3)
+        t("duplicates: a better source is encoded and will replace the "
+          "finished film",
+          (_r2 or {}).get("action") == "replace"
+          and _r2["replaces"][0]["rel"] == "dkr_4k.mkv"
+          and (_dd / "src" / "dkr_remux.mkv").exists())
+        _r3 = duplicate_decision(_ctx, "dkr_tv.mkv",
+                                 {"w": 1920, "hdr": "sdr", "depth": 8,
+                                  "vbr": 2e6, "dur": 5400.0},
+                                 _dd / "src" / "dkr_tv.mkv", _NL3)
+        t("duplicates: a runtime 45 pct shorter is a different cut, kept",
+          _r3 is None and (_dd / "src" / "dkr_tv.mkv").exists())
+        _r4 = duplicate_decision(_ctx, "endgame.mkv",
+                                 {"w": 1920, "hdr": "sdr", "depth": 8,
+                                  "vbr": 2e6, "dur": 9870.0},
+                                 _dd / "src" / "endgame.mkv", _NL3)
+        t("duplicates: a shared TMDB id with a different title is not a "
+          "duplicate (Far From Home / Endgame, id 92804)",
+          _r4 is None and (_dd / "src" / "endgame.mkv").exists())
+        retire_replaced(_ctx, "dkr_remux.mkv", _r2["replaces"], _NL3)
+        t("duplicates: the replaced film is moved aside, not deleted",
+          (_dd / "src" / DUPLICATES_DIR /
+           "DC_03-The_Dark_Knight_Rises-(2012)-AV1_2160p.mkv").exists()
+          and _jd.get("dkr_4k.mkv")["status"] == "duplicate_replaced")
+        _jd.data["files"]["dkr_4k.mkv"] = {
+            "status": "done", "notes": ["identified_49026"],
+            "out": "DC_03-The_Dark_Knight_Rises-(2012)-AV1_2160p.mkv"}
+        (_dd / "dst" / "DC_03-The_Dark_Knight_Rises-(2012)-AV1_2160p.mkv"
+         ).write_bytes(b"x")
+        (_dd / "src" / "dkr_tv.mkv").write_bytes(b"x")
+        _r5 = duplicate_decision(_ctx, "dkr_tv.mkv",
+                                 {"w": 1920, "hdr": "sdr", "depth": 8,
+                                  "vbr": 2e6, "dur": 0},
+                                 _dd / "src" / "dkr_tv.mkv", _NL3)
+        t("duplicates: an old source that cannot be found means nothing "
+          "is moved or encoded, and it goes on the review list",
+          _r5 == {"action": "review"} and (_dd / "src" / "dkr_tv.mkv").exists())
+    finally:
+        _TMDB_META_CACHE.clear()
+        _TMDB_META_CACHE.update(_cache0)
+        _shd.rmtree(_dd, ignore_errors=True)
+    # audio: only English and Japanese, unless there is neither
+    def _aud(idx, lang, ch=6):
+        return {"idx": idx, "lang": lang, "ch": ch, "layout": "5.1(side)",
+                "codec": "ac3", "bit_rate": 640000, "start": 0.0,
+                "title": "", "aux": False}
+
+    def _langs(auds):
+        _i = {"audios": auds}
+        _pl = {"audio": pick_audio(_i)[0], "notes": []}
+        return [s["src"]["lang"] for s in audio_slots(_i, _pl)]
+    t("audio: English, French, Japanese, Spanish keep English and Japanese "
+      "only", _langs([_aud(1, "fre"), _aud(2, "eng"), _aud(3, "spa"),
+                      _aud(4, "jpn")]) == ["eng", "eng", "jpn"])
+    t("audio: French and Japanese keep Japanese only",
+      _langs([_aud(1, "fre"), _aud(2, "jpn")]) == ["jpn"])
+    t("audio: an untagged track beside English is dropped",
+      "und" not in _langs([_aud(1, "und"), _aud(2, "eng")]))
+    t("audio: with neither English nor Japanese, one track is kept",
+      len(_langs([_aud(1, "fre"), _aud(2, "spa")])) == 1)
     t("colour: zscale reads a bt2020c source as BT.2020 non-constant",
       ZM["bt2020c"] == ZM["bt2020nc"]
       and "matrixin=2020_ncl" in build_zscale(
@@ -12409,12 +14866,29 @@ def selftest():
         _ib = _mkinfo([dict(_a(1, "eng", 6), tail_pad=3.0)], [])
         _pb = {"audio": _ib["audios"][0], "notes": []}
         _gb = audio_args(_ib, _pb)
-        t("master: a track needing the silence pad becomes lossless FLAC",
-          _codec_for(_gb, 1) == "flac" and "apad" in _filt_for(_gb, 1))
+        t("master: a LOSSY track needing the silence pad becomes Opus at "
+          "its own bitrate, not FLAC (0.301)",
+          _codec_for(_gb, 1) == "libopus" and "apad" in _filt_for(_gb, 1)
+          and _gb[_gb.index("-b:a:1") + 1] == "640k"
+          and "-mapping_family:a:1" in _gb)
+        _ibl = _mkinfo([dict(_a(1, "eng", 6), codec="truehd", bit_rate=0,
+                             tail_pad=3.0)], [])
+        _pbl = {"audio": _ibl["audios"][0], "notes": []}
+        _gbl = audio_args(_ibl, _pbl)
+        t("master: a LOSSLESS track needing the pad still becomes FLAC",
+          _codec_for(_gbl, 1) == "flac" and "apad" in _filt_for(_gbl, 1))
         _ic = _mkinfo([dict(_a(1, "eng", 6), codec="wmapro")], [])
         _pc = {"audio": _ic["audios"][0], "notes": []}
-        t("master: under auto an awkward codec becomes FLAC, not Opus",
-          _codec_for(audio_args(_ic, _pc), 1) == "flac")
+        _gc = audio_args(_ic, _pc)
+        t("master: under auto an awkward lossy codec becomes Opus at its "
+          "own bitrate (0.301)",
+          _codec_for(_gc, 1) == "libopus"
+          and _gc[_gc.index("-b:a:1") + 1] == "640k")
+        _id = _mkinfo([dict(_a(1, "eng", 6), bit_rate=3000000,
+                            tail_pad=2.0)], [])
+        _gd = audio_args(_id, {"audio": _id["audios"][0], "notes": []})
+        t("master: Opus never past its 256 kbps a channel limit",
+          _gd[_gd.index("-b:a:1") + 1] == "1536k")
         globals()["AUDIO_MODE"] = "opus"
         _pd = {"audio": _ia["audios"][0], "notes": []}
         t("master: audio_mode opus keeps the 0.296 behaviour",

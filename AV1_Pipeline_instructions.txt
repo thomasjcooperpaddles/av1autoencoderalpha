@@ -118,6 +118,15 @@ That is the default, target_res = 2160 in the config. With
 target_res = 1080 every picture over 1080 lines is brought down to 1080
 instead. Nothing is ever scaled up past 1080 lines.
 
+target_res = 720 or 480 (also in the GUI's dropdown) finishes every
+file at that many lines instead: bigger pictures brought down, smaller
+ones upscaled to it, AI upscaler included. Same AV1 MKV as always.
+
+Run order: everything that needs no upconversion is encoded first, then
+everything that does (upscale_last = 1, the default). A film whose black
+bars are baked into its frame only shows it needs upconverting once its
+crop is measured, and is moved to the back of the queue at that point.
+
 Animation is sharpened on its way out (cas_strength, below) on every
 path except one that brings the picture down. Live action is never
 sharpened. What counts as animation is decided per file - see

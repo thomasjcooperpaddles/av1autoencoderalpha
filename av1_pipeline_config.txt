@@ -283,6 +283,13 @@ cq_offset = 0
 # more data for a cleaner picture. The size cap still applies.
 anim_cq_offset = 0
 
+# Run order (0.299). 1: every file that needs no upconversion is encoded
+# first, then everything that does (decided from each file's stored
+# picture height; a film whose black bars are baked into a 1080-line
+# frame is moved to the back once its crop is measured). Each group
+# runs largest first. 0: one queue, largest first, as before.
+upscale_last = 1
+
 # NVENC's own temporal filter: 4 on (default since 0.296), 0 off. It
 # averages matching detail across neighbouring frames before encoding,
 # which steadies the picture and saves bits - MEASURED: 2.9 percent
@@ -322,18 +329,70 @@ lowres_trim_h = 576
 lowres_cq_trim = 8
 lowres_cq_ceil = 36
 
-# SIZE CAP (0.295). No finished file may be more than this many percent
-# larger than its source, even after an upscale:
-#   size_cap_pct       every source (+50 = at most 1.5x the source file)
-#   size_cap_pct_720   720p sources, decided on the stored width
-#                      (1100 to 1699), so 1280x720 and 1280x528 both count
+# SIZE CAP (0.295, changed 0.301 and 0.303). Tom, 2026-11-05: "the goal of
+# the tool is to reduce or maintain data usage, not take up more of it. The
+# ONLY time a film should be using more space is if it has been AI
+# upconverted and more data has been created."
+# ONLY THE PICTURE IS MEASURED (0.303, Tom: "AUDIO does not count towards
+# total size measurement. Only VIDEO."): the finished file's video track
+# is compared with the source FILE's whole size. Sound and subtitles are
+# neither counted nor set aside, so the picture may use the whole of it.
+# The same goes for the 4K budget (uhd_max_gb or the source's size).
+#   size_cap_pct_direct  every file that is NOT AI upscaled - passed
+#                        through, brought down, repaired, or scaled up
+#                        with lanczos: 0 = never bigger than the source.
+#                        -1 switches this cap off.
+#   size_cap_pct         AI upscaled files (+50 = at most 1.5x the source)
+#   size_cap_pct_720     AI upscaled 720p sources, decided on the stored
+#                        width (1100 to 1699), so 1280x720 and 1280x528
+#                        both count
 # The quality settings still decide how a file looks when it fits. When it
 # would not fit, the picture's bitrate is held to what the cap allows:
-# the normal path encodes once more under that ceiling, and the upscale
-# path holds each chunk to the budget still left. A file that still lands
-# over is put on the review list. 0 switches a cap off.
+# the normal path encodes under that ceiling, and the upscale path holds
+# each chunk to the budget still left. A file that still lands over is
+# put on the review list. 0 switches the two AI caps off.
+size_cap_pct_direct = 0
 size_cap_pct = 50
 size_cap_pct_720 = 100
+
+# Before a capped file that is not AI upscaled encodes, short samples at
+# its planned quality say whether it would come out over the cap. If it
+# would, it is encoded straight to the cap instead of being encoded once,
+# found too big, and encoded again. 1 on (default), 0 off.
+size_cap_predict = 1
+
+# How close to the cap the samples may come before the file goes straight
+# to the size-capped encode (0.304). The samples read low: on 11-06
+# Return of the King sampled at 96 pct and came out at 115 pct, Lethal
+# Weapon at 86 pct and came out at 103 pct, each encoded twice. 0.80 means
+# samples past 80 pct of the cap go straight to the cap.
+size_cap_predict_headroom = 0.80
+
+# TOLERANCE (0.305, Tom, 2026-11-08: "allow a ~10% buffer on size caps").
+# Every encode still aims at its cap; a picture that lands up to this many
+# percent past it is kept instead of being encoded again. Applies to every
+# cap above (not AI upscaled, AI, AI 720p). Akira came out at 102 pct of
+# its source on 11-08 and was encoded twice for those 2 pct. 0 = no
+# tolerance, the strict 0.304 behaviour. Range 0 to 50.
+size_cap_tolerance_pct = 10
+
+# LIVE SIZE WATCH (0.305). While a capped encode runs, the picture's size
+# so far is projected to the end of the film. From 15 pct in, when three
+# progress reports in a row (one minute) say it will pass the cap plus its
+# tolerance, the encode is stopped there and the next, tighter size step
+# starts at once - instead of finishing a file that would be thrown away.
+# The strict-ceiling encode is never watched (it cannot overrun).
+# 1 on (default), 0 off.
+size_watch = 1
+
+# SOURCE TIMESTAMPS (0.306). The normal encode keeps each frame's own
+# timestamp from the source. Left to itself ffmpeg rounds them to one tick
+# per frame; on a source whose timestamps sit half a frame off that grid,
+# 7 frames in every 24 then share a neighbour's timestamp, which plays as
+# judder. That is what set aside Fanboys, Beetlejuice and the three Toy
+# Story films in "faulted". Ordinary sources come out identical either way.
+# 1 on (default), 0 = the 0.305 behaviour.
+keep_source_timestamps = 1
 
 # Sources with at least this many lines of real picture keep the quality
 # number their tier earned, even when they are upscaled to 1080.
@@ -360,6 +419,10 @@ upscale_cq_max_h = 720
 #          source stays 1440p; only a picture taller than 2160 lines
 #          comes down to 2160. At or under 1080 lines: the 1080 standard.
 #   1080   every source finishes at 1080, taller ones brought down
+#   720    every source finishes at 720 lines (0.299): bigger ones brought
+#          down, smaller ones upscaled (AI upscaler included) to 720
+#   480    the same at 480 lines. Both are the usual AV1 MKV - for a small
+#          screen or a slow link.
 # Nothing is ever scaled UP past 1080 lines: a DVD or a 1080p Blu-ray in
 # a 4K batch is still finished at 1080p, because the AI upscaler never
 # aims above 1080 lines - inventing 4K detail from a smaller source
@@ -369,6 +432,28 @@ upscale_cq_max_h = 720
 # and a change there applies to that run only, exactly like no_sr.
 # This is library-wide policy, not a per-run preference.
 target_res = 2160
+
+# THE TARGET AS A HARD CEILING (0.307). The target above already brings
+# every taller source down to it, with one exception: a source that is
+# already AV1 has its picture copied untouched at its own size, however
+# tall. With cap_to_target = 1, an AV1 source taller than the target is
+# encoded down to it like any other, so nothing finishes taller than the
+# target (target 1080 + a 4K AV1 film = a 1080p file). Smaller films are
+# upconverted as before, and an AV1 source at or under the target is still
+# copied. 0 (default) changes nothing. The GUI's "Cap at target" box starts
+# from this value every time the window opens; a change there is for that
+# run only. Command line: --cap-res.
+cap_to_target = 0
+
+# HDR SOURCES UNDER 1080 LINES KEEP THEIR OWN SIZE (0.309, Tom, 2026-11-14:
+# "Keep them at their own size"). The AI upscaler handles SDR only, so an
+# HDR picture under the standard height used to be stretched to it with an
+# ordinary resize - more pixels, no more detail - and then held to its
+# source's size like anything not AI upscaled. Blade Runner's 802-line HDR
+# picture needed 19.2 Mbps at 1080 lines and was allowed 9.0; it and three
+# others came out muddy on 11-13. With 1, such a film is encoded at the
+# size it has. 0 = stretch it as before.
+hdr_keep_own_size = 1
 
 # In 4K mode, a picture taller than 1080 lines once the bars are off is
 # PASSED THROUGH at its own size (0.298, Tom: "anything above 1080
@@ -426,6 +511,38 @@ uhd_overhead_mbps = 2.5
 # Set to 0 to switch size prediction off, in which case CQ comes from the
 # tier table alone and only the VBV cap constrains the result.
 uhd_bpp_ref = 0.1157
+
+# Measure each 4K film before encoding it (0.300). The figure above is
+# one title's; this replaces the guess with the film's own numbers. Five
+# 10 second windows are encoded with the film's real filters and
+# settings, up to three times, and CQ is set to the best quality whose
+# measured rate fits the budget - never better than the tier table's
+# CQ, never worse than uhd_cq_ceil. Takes 1-2 minutes per 4K film.
+# Spider-Man: Brand New Day measured 3.25 Mbps at CQ 32 where this
+# figure predicted 7.87, and goes from CQ 32 to CQ 25.
+#   1  measure (default)
+#   0  use the prediction alone, as before 0.300
+uhd_measure = 1
+
+# Duplicates (0.301): "when duplicates encountered, use the highest
+# quality one for the encode, discard the lower quality one."
+# When a source turns out to be a film that is already finished (same
+# TMDB id, the same title in the finished file's name, and a runtime
+# within 10 pct), the two SOURCES are compared: the wider picture wins,
+# then HDR, then bit depth, then video bitrate.
+#   not better  this source is moved to the source folder's
+#               duplicates_discarded folder and not encoded
+#   better      it is encoded, and once it has passed every check the old
+#               finished file and its source are moved there too
+# Nothing is deleted. Empty duplicates_discarded yourself.
+#   1  on (default)
+#   0  off: every source is encoded, as before 0.301
+duplicates = 1
+
+# Where finished films' sources are kept, for the duplicate check to
+# compare against. Blank = the temp_EncodedAlready folder beside the
+# source folder, when there is one.
+done_dir =
 
 # Artifact repair for damaged 4K sources.
 #   auto    repair when the source lands in artifact_repair_tiers.
@@ -565,9 +682,12 @@ subs_blank_first = 1
 #
 #   auto    the master itself, copied untouched, when it is a codec
 #           every player handles (AC3, E-AC3, AAC, DTS and DTS-HD MA,
-#           TrueHD, FLAC, MP3, Opus, PCM); lossless FLAC for anything
-#           more awkward, and for a track that needs silence added at the
-#           end. Nothing is lost. The default since 0.297 (Tom,
+#           TrueHD, FLAC, MP3, Opus, PCM). A track that cannot be copied -
+#           an awkward codec, or one that needs silence added at the end -
+#           becomes lossless FLAC when the master is lossless, and Opus
+#           at the source track's own bitrate when it is lossy (0.301,
+#           Tom: FLAC of decoded lossy 5.1 ran ~2.5 Mbps and, under the
+#           size cap, took the picture's space). The default since 0.297 (Tom,
 #           2026-10-28: "use less compression for the audio; don't
 #           attempt to save space here"). A DTS-HD MA 5.1 film carries
 #           roughly 3-4 GB of sound this way.
